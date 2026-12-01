@@ -2,7 +2,7 @@
 
 # orca-uia
 
-**0.7.0** · [中文](README.zh-CN.md)
+**0.7.0** · [Release highlights](docs/whats-new-0.7.0.md#english) · [中文](README.zh-CN.md)
 
 **Pattern-first, zero-mouse Windows UI Automation MCP server for AI agents.**
 
