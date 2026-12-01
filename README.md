@@ -74,7 +74,7 @@ Register the executable as a stdio MCP server:
 ```
 
 - `examples/cordis.patch.example.yml` is the same thing for the DeepSeek Harness bundle format.
-- `clients/uia-driver.cjs` is a tiny scripted driver for testing without an agent: give it a JSON job (`{ "title": "window title", "steps": [{ "tool": "app_snapshot", "args": {} }] }`), it spawns the server, runs the steps and prints the receipts. Point it at your build with `ORCA_UIA_EXE` (or it checks `./orca-uia.exe` and `dist/win-x64/orca-uia.exe`).
+- `clients/uia-driver.cjs` is a tiny scripted driver for testing without an agent: give it a JSON job (`{ "title": "window title", "steps": [{ "tool": "app_snapshot", "args": {} }] }`), it spawns the server, runs the steps and prints the receipts. An explicit `ORCA_UIA_EXE` path must exist. Without an override, the driver searches `clients/orca-uia.exe`, `dist/win-x64/orca-uia.exe`, then `orca-uia.exe` in the repository root.
 - Full parameter, response, element-ID-scope and error-code reference: [docs/mcp-contract.md](docs/mcp-contract.md).
 
 ### 4. Knowledge Layer & Dependency Boundaries

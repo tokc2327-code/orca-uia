@@ -21,12 +21,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const exeCandidates = [
-  process.env.ORCA_UIA_EXE,
   path.join(__dirname, 'orca-uia.exe'),
   path.join(__dirname, '..', 'dist', 'win-x64', 'orca-uia.exe'),
   path.join(__dirname, '..', 'orca-uia.exe'),
-].filter(Boolean);
-const exe = exeCandidates.find((p) => fs.existsSync(p)) || path.join(__dirname, 'orca-uia.exe');
+];
+const exe = process.env.ORCA_UIA_EXE || exeCandidates.find((p) => fs.existsSync(p)) || exeCandidates[0];
 const jobPath = process.argv[2];
 if (!jobPath) { console.error('usage: node clients/uia-driver.cjs <job.json>'); process.exit(2); }
 if (!fs.existsSync(exe)) { console.error(`orca-uia.exe not found: ${exe} (set ORCA_UIA_EXE)`); process.exit(2); }

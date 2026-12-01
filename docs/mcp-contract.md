@@ -233,7 +233,7 @@
 
 **现在的行为。** 对这类控件，写入前把 `native` 值换算成百分比；写入后用 `TBM_GETPOS` 读控件真值比对。不符合报 `VALUE_READBACK_MISMATCH`，超出控件范围报 `VALUE_OUT_OF_RANGE`。控件位置不会立刻到位，所以比对前会轮询到稳定或超时。有可写 `RangeValuePattern` 的控件（WPF Slider 等）不受影响，仍由 `RangeValuePattern` 分支处理。
 
-**成功回执新增字段。** `unit`、`requested`（请求的原始数字）、`applied`（读到的地面真值）、`applied_verified`、`native_value`、`native_min`、`native_max`。拿不到地面真值时 `applied` 和 `applied_verified` 不出现 —— 没验过就不会填。地面真值通过后不再追加 `warning`，避免与已验证的结果相互矛盾。
+**成功回执新增字段。** `unit`、`requested`（请求的原始数字）、`applied`（读到的地面真值）、`applied_verified`、`native_value`、`native_min`、`native_max`。仅当 `applied_verified === true` 时，才能确认写入值与可信回读一致。`false` 表示未确认，例如回读不匹配，或轨道条范围退化、返回非数值而无法确认（后者带 `warning` 和不可信的 `readback`）。部分分支会省略 `applied_verified`，此时也没有确认。有可报告的读数时会填 `applied`，调用方应同时检查验证状态。地面真值通过后不再追加 `warning`，避免与已验证的结果相互矛盾。
 
 ## 版本规则
 

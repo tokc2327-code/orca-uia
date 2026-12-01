@@ -75,7 +75,7 @@ dotnet publish src/OrcaUia.csproj -c Release -r win-x64
 
 - `examples/cordis.patch.example.yml` 是同一件事的 DeepSeek Harness 插件包写法。
 - `clients/uia-driver.cjs` 是一个很小的脚本驱动器,不开 agent 也能测:给它一份 JSON 任务
-  (`{ "title": "窗口标题", "steps": [{ "tool": "app_snapshot", "args": {} }] }`),它会拉起服务、按步执行并打印回执;用 `ORCA_UIA_EXE` 指向你的构建(未指定时也会自动查找同目录 `orca-uia.exe` 与 `dist/win-x64/orca-uia.exe`)。
+  (`{ "title": "窗口标题", "steps": [{ "tool": "app_snapshot", "args": {} }] }`),它会拉起服务、按步执行并打印回执;显式指定的 `ORCA_UIA_EXE` 路径不存在时直接报错。未指定时，依次查找 `clients/orca-uia.exe`、`dist/win-x64/orca-uia.exe` 和仓库根目录的 `orca-uia.exe`。
 - 参数、返回、元素 ID 作用域、错误码的完整说明见 [docs/mcp-contract.md](docs/mcp-contract.md)。
 
 ### 4. 知识层与包内外依赖边界
