@@ -390,7 +390,7 @@ class McpClient {
     const isError = !!resp.result?.isError;
     let parsed = null;
     try { parsed = JSON.parse(text); } catch {}
-    return { isError, text, json: parsed };
+    return { isError, text, json: parsed, structured: resp.result?.structuredContent ?? null };
   }
 
   async close() {
@@ -401,6 +401,82 @@ class McpClient {
     ]);
     try { this.proc.kill(); } catch {}
   }
+
+  async closeAndWaitExit(timeoutMs = 5000) {
+    if (this.proc.exitCode !== null) {
+      return { exited: true, code: this.proc.exitCode, signal: this.proc.signalCode };
+    }
+    const exitPromise = new Promise((res) => {
+      this.proc.once('exit', (code, signal) => res({ exited: true, code, signal }));
+    });
+    try { this.proc.stdin.end(); } catch {}
+    const res = await Promise.race([
+      exitPromise,
+      sleep(timeoutMs).then(() => ({ exited: false, code: null, signal: null })),
+    ]);
+    if (!res.exited) {
+      try { this.proc.kill(); } catch {}
+    }
+    return res;
+  }
+}
+
+function startV063Fixture(title = 'OrcaUiaV063Fixture', emptyTree = false) {
+  const path = require('path');
+  const scriptPath = path.join(__dirname, 'fixtures', 'v063-fixture.ps1');
+  const args = ['-NoProfile', '-File', scriptPath, '-Title', title];
+  if (emptyTree) args.push('-EmptyTree');
+  const proc = spawn('pwsh', args, {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+
+  const rl = readline.createInterface({ input: proc.stdout });
+  let infoResolve;
+  const infoPromise = new Promise((res, rej) => { infoResolve = { res, rej }; });
+  const lineWaiters = [];
+
+  rl.on('line', (line) => {
+    if (line.startsWith('READY:')) {
+      infoResolve.res(JSON.parse(line.slice(6)));
+      return;
+    }
+    const w = lineWaiters.shift();
+    if (w) w.res(line);
+  });
+
+  let stderr = '';
+  proc.stderr.on('data', (d) => { stderr += d.toString(); });
+  proc.on('exit', (code) => {
+    infoResolve.rej(new Error(`v063 fixture exited ${code}: ${stderr}`));
+    while (lineWaiters.length) lineWaiters.shift().rej(new Error(`v063 fixture exited ${code}`));
+  });
+
+  return {
+    proc,
+    ready: () => infoPromise,
+    send(cmd) {
+      proc.stdin.write(`${cmd}\n`);
+    },
+    sendAndWait(cmd, timeoutMs = 5000) {
+      return new Promise((res, rej) => {
+        const timer = setTimeout(() => rej(new Error(`v063 fixture timeout for ${cmd}`)), timeoutMs);
+        lineWaiters.push({
+          res: (line) => { clearTimeout(timer); res(line); },
+          rej: (err) => { clearTimeout(timer); rej(err); },
+        });
+        proc.stdin.write(`${cmd}\n`);
+      });
+    },
+    async close() {
+      try { proc.stdin.write('quit\n'); } catch {}
+      await Promise.race([
+        new Promise((r) => proc.once('exit', r)),
+        sleep(2000),
+      ]);
+      try { proc.kill(); } catch {}
+    },
+  };
 }
 
 module.exports = {
@@ -410,5 +486,6 @@ module.exports = {
   sleep,
   startSampler,
   startFixture,
+  startV063Fixture,
   McpClient,
 };

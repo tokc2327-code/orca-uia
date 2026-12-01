@@ -16,30 +16,38 @@ public partial class Engine
 {
     const int EventQueueLimit = 1024;
     const int JournalLimit = 2048;
-    static readonly string[] EventKinds = ["structure", "property", "appear", "gone", "focus"];
+    static readonly string[] DefaultEventKinds = ["structure", "property", "appear", "gone", "focus"];
+    static readonly string[] EventKinds = ["structure", "property", "appear", "gone", "focus", "window_opened"];
     readonly Dictionary<string, Watch> watches = new();
     readonly Dictionary<string, string> stoppedWatches = new();
     AutomationElement? lastSnapshotWindow;
     long snapshotGeneration;
+    readonly object snapshotCtxGate = new();
+    long currentWinHwnd;
+    long currentSnapshotHwnd;
 
     [DllImport("user32.dll")]
     static extern bool IsWindow(IntPtr handle);
     [DllImport("user32.dll")]
     static extern uint GetWindowThreadProcessId(IntPtr handle, out uint pid);
 
-    sealed record NodeInfo(string? id, string? aid, string? name, string? type, string? runtime_id, long? snapshot, bool unmatched);
+    sealed record NodeInfo(string? id, string? aid, string? name, string? type, string? runtime_id, long? snapshot, bool unmatched, string alignment = "not_attempted", string? alignment_reason = null, string? alignment_basis = null);
     sealed record WatchedWindow(int pid, string? title, long hwnd);
-    sealed record Item(long seq, DateTimeOffset ts, string kind, WatchedWindow window, NodeInfo node, object? change, string confidence);
-    sealed record Raw(AutomationElement sender, string kind, string? property, object? value, DateTimeOffset ts);
-    sealed record Pending(NodeInfo Node, string Kind, string Property, object? Before, object? After, DateTimeOffset Ts, int Count);
+    sealed record Item(long seq, DateTimeOffset ts, string kind, WatchedWindow window, NodeInfo? node, object? change, string confidence);
+    sealed record Raw(AutomationElement sender, string kind, string? property, object? value, DateTimeOffset ts, long EnqueueGeneration, long EnqueueWindowHwnd);
+    sealed record Pending(NodeInfo Node, string Kind, string Property, object? Before, object? After, DateTimeOffset Ts, int Count, long EnqueueGeneration, long EnqueueWindowHwnd, bool CrossedGeneration);
 
     sealed class Watch
     {
         public required string Id;
-        public required AutomationElement Root;
+        public AutomationElement? Root;
         public required AutomationElement?[] Keep;
         public required WatchedWindow Window;
         public required HashSet<string> Kinds;
+        public required Func<(long Gen, long Hwnd)> SnapshotCtx;
+        public bool HasDesktop;
+        public int TargetPid;
+        public bool SubtreeDetached;
         public required int DebounceMs;
         public required DateTimeOffset Expires;
         public readonly object InboxGate = new();
@@ -63,6 +71,7 @@ public partial class Engine
         public void Push(AutomationElement sender, string kind, string? property = null, object? value = null)
         {
             bool accepted = false;
+            var (enqGen, enqHwnd) = SnapshotCtx();
             lock (InboxGate)
             {
                 if (Active)
@@ -70,7 +79,7 @@ public partial class Engine
                     Interlocked.Increment(ref RawCount);
                     if (Interlocked.Increment(ref Queued) <= EventQueueLimit)
                     {
-                        Inbox.Enqueue(new Raw(sender, kind, property, value, DateTimeOffset.UtcNow));
+                        Inbox.Enqueue(new Raw(sender, kind, property, value, DateTimeOffset.UtcNow, enqGen, enqHwnd));
                         accepted = true;
                     }
                     else
@@ -86,67 +95,174 @@ public partial class Engine
 
     static string Cursor(Watch watch, long seq) => $"{watch.Id}:{seq}";
 
-    void MarkSnapshot()
+    long AdvanceGeneration(bool clearRecipes = true, bool clearLastSnapshot = false)
     {
-        lastSnapshotWindow = win;
-        snapshotGeneration++;
+        long hw = 0;
+        if (win != null)
+        {
+            try { hw = win.Properties.NativeWindowHandle.ValueOrDefault; } catch { }
+        }
+        lock (snapshotCtxGate)
+        {
+            snapshotGeneration++;
+            if (clearRecipes)
+            {
+                recipes.Clear();
+                idCounter = 0;
+            }
+            currentWinHwnd = hw;
+            if (clearLastSnapshot)
+            {
+                lastSnapshotWindow = null;
+                currentSnapshotHwnd = 0;
+            }
+            return snapshotGeneration;
+        }
     }
 
-    string SnapshotDelta(JsonObject args) { EventsTick(); return PollEvents(args, true); }
-
-    string Events(JsonObject args)
+    void MarkSnapshot()
     {
+        long hw = 0;
+        if (win != null)
+        {
+            try { hw = win.Properties.NativeWindowHandle.ValueOrDefault; } catch { }
+        }
+        lock (snapshotCtxGate)
+        {
+            lastSnapshotWindow = win;
+            currentSnapshotHwnd = hw;
+        }
+    }
+
+    (long Gen, long Hwnd) GetCurrentSnapshotContext()
+    {
+        lock (snapshotCtxGate) return (snapshotGeneration, currentSnapshotHwnd);
+    }
+
+    string SnapshotDelta(JsonObject args) => SnapshotDeltaWithMeta(args).Text;
+
+    ToolOutput SnapshotDeltaWithMeta(JsonObject args)
+    {
+        if (ParseOptionalBoolArg(args, "include_ancestry", false))
+            throw new ToolError("BAD_ARGS",
+                "include_ancestry=true is only supported on full app_snapshot and cannot be combined with since.",
+                "Omit since to run a full app_snapshot with include_ancestry=true, or set include_ancestry=false when polling event deltas with since.");
+        EventsTick();
+        return PollEventsWithMeta(args, true);
+    }
+
+    string Events(JsonObject args) => EventsWithMeta(args).Text;
+
+    ToolOutput EventsWithMeta(JsonObject args)
+    {
+        if (ParseOptionalBoolArg(args, "include_ancestry", false))
+            throw new ToolError("BAD_ARGS",
+                "include_ancestry is not supported by app_events.",
+                "Call full app_snapshot with include_ancestry=true to collect window-rooted ancestry evidence.");
         EventsTick();
         return args["action"]?.GetValue<string>() switch
         {
-            "subscribe" => Subscribe(args),
-            "poll" => PollEvents(args, false),
-            "unsubscribe" => Unsubscribe(args),
-            "status" => EventStatus(args),
-            _ => throw new ToolError("BAD_ARGS", "action must be subscribe, poll, unsubscribe or status")
+            "subscribe" => new ToolOutput(Subscribe(args)),
+            "poll" => PollEventsWithMeta(args, false),
+            "unsubscribe" => new ToolOutput(Unsubscribe(args)),
+            "status" => new ToolOutput(EventStatus(args)),
+            _ => throw new ToolError("BAD_ARGS", "The requested app_events action is not supported.", "Set action to subscribe, poll, unsubscribe, or status.")
         };
     }
 
     string Subscribe(JsonObject args)
     {
-        if (watches.Count >= 4) throw new ToolError("EVENTS_BUSY", "at most four active subscriptions");
-        if (args["window"] is not JsonObject filter)
-            throw new ToolError("BAD_ARGS", "window must contain pid or title_contains");
-        int? pid = filter["pid"]?.GetValue<int>();
-        string? title = filter["title_contains"]?.GetValue<string>();
-        if (pid is not > 0 && string.IsNullOrWhiteSpace(title))
-            throw new ToolError("BAD_ARGS", "window must contain pid or title_contains");
-        var root = FindWatchWindow(pid, title) ?? throw new ToolError("WINDOW_NOT_FOUND", "no top-level window matched");
-        var requested = args["kinds"] is JsonArray arr ? arr.Select(v => v?.GetValue<string>() ?? "").ToArray() : EventKinds;
+        if (watches.Count >= 4) throw new ToolError("EVENTS_BUSY", "The active subscription limit of four has been reached.", "Call app_events action=\"unsubscribe\" with an existing subscription_id, or wait for a lease to expire.");
+        var requested = args["kinds"] is JsonArray arr ? arr.Select(v => v?.GetValue<string>() ?? "").ToArray() : DefaultEventKinds;
         if (requested.Length == 0 || requested.Any(kind => !EventKinds.Contains(kind)))
-            throw new ToolError("BAD_ARGS", "unsupported or empty kinds");
-        var handle = new IntPtr(root.Properties.NativeWindowHandle.ValueOrDefault);
-        if (handle == IntPtr.Zero)
+            throw new ToolError("BAD_ARGS", "The kinds list is empty or contains an unsupported event kind.", "Pass one or more of structure, property, appear, gone, focus, or window_opened in kinds.");
+
+        var kindsSet = new HashSet<string>(requested);
+        bool hasDesktop = kindsSet.Contains("window_opened");
+        bool hasSubtree = kindsSet.Any(k => k != "window_opened");
+
+        WatchedWindow? attached = null;
+        if (hasDesktop)
         {
-            ReleaseElement(root, win, lastSnapshotWindow);
-            throw new ToolError("WINDOW_NOT_FOUND", "window has no HWND");
+            attached = attachedIdentity ?? throw new ToolError("NOT_ATTACHED",
+                "No attached window identity is available for window_opened.",
+                "Call app_attach on the target process before subscribing to window_opened.");
         }
+
+        var filter = args["window"] as JsonObject;
+        int? pid = filter?["pid"]?.GetValue<int>();
+        string? title = filter?["title_contains"]?.GetValue<string>();
+
+        AutomationElement? root = null;
+        WatchedWindow watchWindow;
+        if (!hasDesktop)
+        {
+            if (filter is null || (pid is not > 0 && string.IsNullOrWhiteSpace(title)))
+                throw new ToolError("BAD_ARGS", "The window selector contains neither pid nor title_contains.", "Pass window.pid or window.title_contains to identify the window.");
+            root = FindWatchWindow(pid, title) ?? throw new ToolError("WINDOW_NOT_FOUND", "No top-level window matched the supplied selector.", "Call app_window with action=\"list\" and pass a matching pid or title_contains in window.");
+            var handle = new IntPtr(root.Properties.NativeWindowHandle.ValueOrDefault);
+            if (handle == IntPtr.Zero)
+            {
+                ReleaseElement(root, win, lastSnapshotWindow);
+                throw new ToolError("WINDOW_NOT_FOUND", "The selected window has no usable HWND.", "Call app_window with action=\"list\" and select a top-level window with a valid handle.");
+            }
+            watchWindow = new WatchedWindow(root.Properties.ProcessId.ValueOrDefault, root.Properties.Name.ValueOrDefault, handle.ToInt64());
+        }
+        else if (!hasSubtree)
+        {
+            if (pid is > 0 && pid.Value != attached!.pid)
+                throw new ToolError("BAD_ARGS", $"window.pid {pid.Value} does not match the currently attached PID {attached.pid}.", "Omit window or pass the currently attached window's pid/title_contains.");
+            if (!string.IsNullOrWhiteSpace(title) && (attached!.title is null || !attached.title.Contains(title, StringComparison.OrdinalIgnoreCase)))
+                throw new ToolError("BAD_ARGS", "window.title_contains does not match the currently attached window.", "Omit window or pass a title_contains matching the currently attached window.");
+            watchWindow = attached!;
+        }
+        else
+        {
+            if (filter is null || (pid is not > 0 && string.IsNullOrWhiteSpace(title)))
+                throw new ToolError("BAD_ARGS", "The window selector contains neither pid nor title_contains.", "Pass window.pid or window.title_contains to identify the window.");
+            root = FindWatchWindow(pid, title) ?? throw new ToolError("WINDOW_NOT_FOUND", "No top-level window matched the supplied selector.", "Call app_window with action=\"list\" and pass a matching pid or title_contains in window.");
+            var handle = new IntPtr(root.Properties.NativeWindowHandle.ValueOrDefault);
+            if (handle == IntPtr.Zero)
+            {
+                ReleaseElement(root, win, lastSnapshotWindow);
+                throw new ToolError("WINDOW_NOT_FOUND", "The selected window has no usable HWND.", "Call app_window with action=\"list\" and select a top-level window with a valid handle.");
+            }
+            int rootPid = root.Properties.ProcessId.ValueOrDefault;
+            if (rootPid != attached!.pid)
+            {
+                ReleaseElement(root, win, lastSnapshotWindow);
+                throw new ToolError("BAD_ARGS", $"The selected window belongs to PID {rootPid}, which does not match the currently attached PID {attached.pid}.", "Select a window belonging to the currently attached process, or call app_attach on the target process first.");
+            }
+            watchWindow = new WatchedWindow(rootPid, root.Properties.Name.ValueOrDefault, handle.ToInt64());
+        }
+
         var debounce = Bounded(args, "debounce_ms", 80, 0, 1000);
         int lease = Bounded(args, "lease_s", 60, 1, 900);
         var watch = new Watch
         {
-            Id = Guid.NewGuid().ToString("N"), Root = root,
-            Keep = [root, win, lastSnapshotWindow],
-            Window = new(root.Properties.ProcessId.ValueOrDefault, root.Properties.Name.ValueOrDefault, handle.ToInt64()),
-            Kinds = new HashSet<string>(requested), DebounceMs = debounce, Expires = DateTimeOffset.UtcNow.AddSeconds(lease)
+            Id = Guid.NewGuid().ToString("N"),
+            Root = root,
+            Keep = root is null ? [win, lastSnapshotWindow] : [root, win, lastSnapshotWindow],
+            Window = watchWindow,
+            Kinds = kindsSet,
+            SnapshotCtx = GetCurrentSnapshotContext,
+            HasDesktop = hasDesktop,
+            TargetPid = hasDesktop ? attached!.pid : watchWindow.pid,
+            DebounceMs = debounce,
+            Expires = DateTimeOffset.UtcNow.AddSeconds(lease)
         };
         try
         {
             int regStep = 0;
             int? failAt = int.TryParse(Environment.GetEnvironmentVariable("ORCA_UIA_TEST_INJECT_SUBSCRIBE_FAIL_STEP"), out var f) ? f : null;
-            if (watch.Kinds.Overlaps(["structure", "appear", "gone"]))
+            if (root is not null && watch.Kinds.Overlaps(["structure", "appear", "gone"]))
             {
                 watch.Tree = EventTree(root);
                 var handler = root.RegisterStructureChangedEvent(TreeScope.Subtree, (sender, _, _) => watch.Push(sender, "structure"));
                 watch.Unregister.Add(() => root.FrameworkAutomationElement.UnregisterStructureChangedEventHandler(handler));
                 if (failAt == ++regStep) throw new InvalidOperationException("injected subscribe failure");
             }
-            if (watch.Kinds.Overlaps(["property", "focus"]))
+            if (root is not null && watch.Kinds.Overlaps(["property", "focus"]))
             {
                 var prop = auto.PropertyLibrary;
                 var focus = prop.Element.HasKeyboardFocus;
@@ -167,10 +283,14 @@ public partial class Engine
                     if (failAt == ++regStep) throw new InvalidOperationException("injected subscribe failure");
                 }
             }
+            if (hasDesktop)
+            {
+                desktopWatcher.Acquire(watch, watch.TargetPid);
+            }
         }
         catch
         {
-            DetachEvents(watch);
+            DetachEvents(watch, out _);
             throw;
         }
         watches.Add(watch.Id, watch);
@@ -181,7 +301,7 @@ public partial class Engine
     static int Bounded(JsonObject args, string key, int fallback, int low, int high)
     {
         var num = args[key]?.GetValue<int>() ?? fallback;
-        if (num < low || num > high) throw new ToolError("BAD_ARGS", $"{key} must be {low}..{high}");
+        if (num < low || num > high) throw new ToolError("BAD_ARGS", $"The {key} value {num} is outside the allowed range {low}..{high}.", $"Set {key} to an integer from {low} through {high}.");
         return num;
     }
 
@@ -203,8 +323,8 @@ public partial class Engine
     {
         if (watches.TryGetValue(id, out var item)) return item;
         if (stoppedWatches.TryGetValue(id, out var status))
-            throw new ToolError(status, "subscription is no longer active");
-        throw new ToolError("EVENTS_UNKNOWN_SUBSCRIPTION", "subscription_id or cursor required");
+            throw new ToolError(status, "The subscription is no longer active.", "Call app_events with action=\"subscribe\" and the window selector to create a new subscription.");
+        throw new ToolError("EVENTS_UNKNOWN_SUBSCRIPTION", "No active subscription was identified.", "Call app_events with action=\"status\" to inspect subscriptions, or pass a valid subscription_id or cursor.");
     }
 
     void StopWatch(Watch watch, string reason)
@@ -212,7 +332,9 @@ public partial class Engine
         watches.Remove(watch.Id);
         stoppedWatches[watch.Id] = reason;
         if (stoppedWatches.Count > 64) stoppedWatches.Remove(stoppedWatches.Keys.First());
-        DetachEvents(watch);
+        int failures = DetachEvents(watch, out _);
+        if (failures > 0)
+            Console.Error.WriteLine($"[orca-uia] {failures} event handler(s) failed to detach when stopping subscription {watch.Id} ({reason}).");
     }
 
     AutomationElement? FindWatchWindow(int? pid, string? title)
@@ -287,12 +409,12 @@ public partial class Engine
         }
     }
 
-    int DetachEvents(Watch watch)
+    int DetachSubtreeEvents(Watch watch, bool deactivate)
     {
         Action[] removals;
         lock (watch.InboxGate)
         {
-            watch.Active = false;
+            if (deactivate) watch.Active = false;
             removals = watch.Unregister.ToArray();
             watch.Unregister.Clear();
             DrainInbox(watch);
@@ -311,8 +433,22 @@ public partial class Engine
         watch.Tree.Clear();
         watch.Pending.Clear();
         watch.Values.Clear();
-        watch.Journal.Clear();
         ReleaseElement(watch.Root, win, lastSnapshotWindow);
+        watch.Root = null;
+        watch.SubtreeDetached = true;
+        return failed;
+    }
+
+    int DetachEvents(Watch watch, out bool desktopRemoved)
+    {
+        int failed = DetachSubtreeEvents(watch, deactivate: true);
+        watch.Journal.Clear();
+        desktopRemoved = false;
+        if (watch.HasDesktop)
+        {
+            desktopRemoved = desktopWatcher.Release(watch, out int desktopFailures);
+            failed += desktopFailures;
+        }
         return failed;
     }
 
@@ -323,9 +459,10 @@ public partial class Engine
         watches.Remove(watch.Id);
         stoppedWatches[watch.Id] = "EVENTS_UNSUBSCRIBED";
         if (stoppedWatches.Count > 64) stoppedWatches.Remove(stoppedWatches.Keys.First());
-        int failures = DetachEvents(watch);
-        if (failures != 0) throw new ToolError("EVENTS_CLEANUP_FAILED", $"{failures} UIA handlers could not be removed");
-        return Json(new { ok = true, subscription_id = watch.Id, removed_handlers = count, raw_events = watch.RawCount });
+        int failures = DetachEvents(watch, out bool desktopRemoved);
+        int removed = count + (desktopRemoved ? 1 : 0);
+        if (failures != 0) throw new ToolError("EVENTS_CLEANUP_FAILED", $"{failures} UIA event handlers could not be removed.", "Stop creating subscriptions and restart the orca-uia server before subscribing again.");
+        return Json(new { ok = true, subscription_id = watch.Id, removed_handlers = removed, raw_events = watch.RawCount });
     }
 
     string EventStatus(JsonObject args)
@@ -333,7 +470,8 @@ public partial class Engine
         if (args["subscription_id"]?.GetValue<string>() is string id)
             return Json(StatusOf(GetWatch(id)));
         return Json(new { active_subscriptions = watches.Count,
-            registered_handlers = watches.Values.Sum(w => w.Unregister.Count),
+            registered_handlers = watches.Values.Sum(w => w.Unregister.Count) + desktopWatcher.RegisteredHandlers,
+            desktop_watcher = desktopWatcher.Status(),
             subscriptions = watches.Values.Select(StatusOf).ToArray() });
     }
 
@@ -345,7 +483,9 @@ public partial class Engine
         dropped_raw = watch.RawDropped, evicted = watch.Evicted
     };
 
-    string PollEvents(JsonObject args, bool delta)
+    string PollEvents(JsonObject args, bool delta) => PollEventsWithMeta(args, delta).Text;
+
+    ToolOutput PollEventsWithMeta(JsonObject args, bool delta)
     {
         var cursor = args["since"]?.GetValue<string>();
         string? id = args["subscription_id"]?.GetValue<string>();
@@ -354,61 +494,146 @@ public partial class Engine
         {
             var parts = cursor.Split(':');
             if (parts.Length != 2 || !long.TryParse(parts[1], out seq) || seq < 0 || id != null && id != parts[0])
-                throw new ToolError("EVENTS_BAD_CURSOR", "cursor does not belong to this subscription");
+                throw new ToolError("EVENTS_BAD_CURSOR", "The cursor does not belong to this subscription.", "Call app_events action=\"poll\" with the cursor returned for this subscription, or subscribe again.");
             id = parts[0];
         }
         var watch = GetWatch(id ?? "");
-        if (seq > watch.Seq) throw new ToolError("EVENTS_BAD_CURSOR", "cursor is ahead of the journal");
+        if (seq > watch.Seq) throw new ToolError("EVENTS_BAD_CURSOR", "The cursor sequence is ahead of the event journal.", "Use a cursor returned by this subscription's latest poll response.");
         if (seq < watch.Evicted || watch.RawDropped > 0)
-            throw new ToolError("EVENTS_CURSOR_STALE", "event loss detected; refresh snapshot and subscribe again");
+            throw new ToolError("EVENTS_CURSOR_STALE", "Events were lost before the cursor could be read.", "Call app_snapshot to refresh the UI state, then create a new app_events subscription.");
         int limit = Bounded(args, "limit", 64, 1, 256);
         int maxBytes = Bounded(args, "max_bytes", 16384, 512, 262144);
+
+        var capParams = new JsonObject
+        {
+            ["subscription_id"] = watch.Id,
+            ["since"] = cursor,
+            ["limit"] = limit,
+            ["max_bytes"] = maxBytes
+        };
+        if (delta)
+            capParams["kind_filter"] = new JsonArray("appear", "gone", "property", "window_opened");
+        else
+            capParams["action"] = "poll";
+
+        var baseCapture = BuildCaptureEnvelope(
+            delta ? "app_snapshot.since" : "app_events.poll",
+            capParams,
+            new JsonObject(),
+            new JsonObject(),
+            watch.Window);
+
         var items = new List<Item>();
         long next = seq;
         foreach (var item in watch.Journal)
         {
             if (item.seq <= seq) continue;
-            if (delta && item.kind is not ("appear" or "gone" or "property"))
+            if (delta && item.kind is not ("appear" or "gone" or "property" or "window_opened"))
             {
                 next = item.seq;
                 continue;
             }
             if (items.Count == limit) break;
             items.Add(item);
-            string provisional = EncodePage(items, item.seq, watch, delta);
+            string provisional = EncodePage(items, seq, item.seq, limit, maxBytes, cursor, watch, delta, baseCapture).ToJsonString();
             if (Encoding.UTF8.GetByteCount(provisional) > maxBytes)
             {
                 items.RemoveAt(items.Count - 1);
                 if (items.Count == 0)
-                    throw new ToolError("EVENTS_MAX_BYTES", "increase max_bytes for the next event");
+                    throw new ToolError("EVENTS_MAX_BYTES", "The next event exceeds the current max_bytes limit.", "Call app_events action=\"poll\" or app_snapshot with since using the same cursor and a larger max_bytes value, up to 262144.");
                 break;
             }
             next = item.seq;
         }
-        return EncodePage(items, next, watch, delta);
+        var page = EncodePage(items, seq, next, limit, maxBytes, cursor, watch, delta, baseCapture);
+        return new ToolOutput(page.ToJsonString(), page.DeepClone());
     }
 
-    static string EncodePage(List<Item> items, long seq, Watch watch, bool delta)
+    static JsonObject EncodePage(List<Item> items, long fromSeq, long seq, int limit, int maxBytes, string? sinceCursor, Watch watch, bool delta, JsonObject baseCapture)
     {
+        int unmatched = items.Count(item => item.node?.unmatched == true);
+        bool hasMore = seq < watch.Seq;
+        string nextCursor = Cursor(watch, seq);
+
+        var capture = (JsonObject)baseCapture.DeepClone();
+        capture["counts"] = new JsonObject
+        {
+            ["returned"] = items.Count,
+            ["unmatched"] = unmatched,
+            ["has_more"] = hasMore,
+            ["page_seq_start"] = fromSeq,
+            ["page_seq_end"] = seq,
+            ["journal_seq_end"] = watch.Seq
+        };
+        var scope = new JsonObject
+        {
+            ["mode"] = delta ? "event_delta" : "event_page",
+            ["complete_window_coverage"] = false,
+            ["can_prove_absence"] = false,
+            ["ancestry_included"] = false,
+            ["ancestry_supported"] = false,
+            ["absence_prohibited_reason"] = delta
+                ? "event_delta_only_reflects_filtered_journal_page_not_full_window_scan"
+                : "event_page_only_reflects_subscribed_events_within_cursor_window",
+            ["pagination"] = new JsonObject
+            {
+                ["since_cursor"] = sinceCursor,
+                ["next_cursor"] = nextCursor,
+                ["from_seq"] = fromSeq,
+                ["to_seq"] = seq,
+                ["limit"] = limit,
+                ["max_bytes"] = maxBytes,
+                ["has_more"] = hasMore
+            }
+        };
+        if (delta)
+        {
+            scope["included_kinds"] = new JsonArray("appear", "gone", "property", "window_opened");
+            scope["skipped_kinds"] = new JsonArray("structure", "focus");
+        }
+        else
+        {
+            scope["subscribed_kinds"] = new JsonArray(watch.Kinds.OrderBy(k => k, StringComparer.Ordinal).Select(k => (JsonNode)k).ToArray());
+        }
+        capture["scope"] = scope;
+
         var root = new JsonObject
         {
             [delta ? "changes" : "events"] = JsonSerializer.SerializeToNode(items),
-            ["cursor"] = Cursor(watch, seq),
-            ["unmatched"] = items.Count(item => item.node.unmatched),
-            ["has_more"] = seq < watch.Seq
+            ["cursor"] = nextCursor,
+            ["unmatched"] = unmatched,
+            ["has_more"] = hasMore,
+            ["capture"] = capture
         };
-        return root.ToJsonString();
+        return root;
+    }
+
+    static string? ApplyEventRuntimeIdTestHook(string? name, string? rid)
+    {
+        var hook = Environment.GetEnvironmentVariable("ORCA_UIA_TEST_INJECT_EVENT_RUNTIME_ID");
+        if (string.IsNullOrEmpty(hook) || string.IsNullOrEmpty(name)) return rid;
+        foreach (var entry in hook.Split(';', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = entry.IndexOf('=');
+            if (eq <= 0) continue;
+            var targetName = entry[..eq];
+            var val = entry[(eq + 1)..];
+            if (string.Equals(name, targetName, StringComparison.Ordinal))
+                return string.Equals(val, "MISSING", StringComparison.OrdinalIgnoreCase) ? null : val;
+        }
+        return rid;
     }
 
     static NodeInfo Describe(AutomationElement el)
     {
         try
         {
-            var key = el.FrameworkAutomationElement.RuntimeId.ValueOrDefault;
-            return new NodeInfo(null, el.Properties.AutomationId.ValueOrDefault, el.Properties.Name.ValueOrDefault,
-                el.Properties.ControlType.ValueOrDefault.ToString(), key is { Length: > 0 } ? string.Join(".", key) : null, null, true);
+            var name = el.Properties.Name.ValueOrDefault;
+            var rid = ApplyEventRuntimeIdTestHook(name, TryReadRuntimeId(el, out _));
+            return new NodeInfo(null, el.Properties.AutomationId.ValueOrDefault, name,
+                el.Properties.ControlType.ValueOrDefault.ToString(), rid, null, true, "not_attempted", null, null);
         }
-        catch { return new NodeInfo(null, null, null, null, null, null, true); }
+        catch { return new NodeInfo(null, null, null, null, null, null, true, "not_attempted", null, null); }
     }
 
     Dictionary<string, NodeInfo> EventTree(AutomationElement root)
@@ -446,27 +671,104 @@ public partial class Engine
         return tree;
     }
 
-    NodeInfo Align(Watch watch, NodeInfo node)
+    NodeInfo Align(Watch watch, NodeInfo node, long? enqueueGen, long? enqueueHwnd, bool crossedGeneration = false)
     {
-        if (lastSnapshotWindow is null || node.type is null || recipes.Count == 0) return node;
+        long currentGen;
+        long snapshotHw;
+        AutomationElement? snapWin;
+        lock (snapshotCtxGate)
+        {
+            currentGen = snapshotGeneration;
+            snapshotHw = currentSnapshotHwnd;
+            snapWin = lastSnapshotWindow;
+        }
+
+        if (snapWin is null || currentGen <= 0)
+            return node with { unmatched = true, alignment = "not_attempted", alignment_reason = "no_snapshot", alignment_basis = null };
         try
         {
-            if (lastSnapshotWindow.Properties.NativeWindowHandle.ValueOrDefault != watch.Window.hwnd) return node;
+            long liveSnapHw = snapshotHw != 0 ? snapshotHw : snapWin.Properties.NativeWindowHandle.ValueOrDefault;
+            if (liveSnapHw != watch.Window.hwnd || (enqueueHwnd.HasValue && enqueueHwnd.Value != 0 && enqueueHwnd.Value != liveSnapHw))
+                return node with { unmatched = true, alignment = "not_attempted", alignment_reason = "window_mismatch", alignment_basis = null };
+        }
+        catch
+        {
+            return node with { unmatched = true, alignment = "not_attempted", alignment_reason = "window_mismatch", alignment_basis = null };
+        }
+        if (crossedGeneration || !enqueueGen.HasValue || enqueueGen.Value <= 0 || enqueueGen.Value != currentGen)
+            return node with { unmatched = true, alignment = "unmatched", alignment_reason = "generation_mismatch", alignment_basis = null };
+        if (recipes.Count == 0)
+            return node with { unmatched = true, alignment = "not_attempted", alignment_reason = "empty_recipes", alignment_basis = null };
+
+        try
+        {
+            if (!string.IsNullOrEmpty(node.runtime_id))
+            {
+                var ridHits = recipes.Where(entry =>
+                        entry.Value.Generation == currentGen
+                        && entry.Value.WindowHwnd == watch.Window.hwnd
+                        && entry.Value.CollectorInstanceId == collectorInstanceId
+                        && entry.Value.RuntimeId == node.runtime_id)
+                    .Take(2).ToArray();
+                if (ridHits.Length > 1)
+                    return node with { unmatched = true, alignment = "unmatched", alignment_reason = "runtime_id_duplicate", alignment_basis = "runtime_id" };
+                if (ridHits.Length == 1)
+                {
+                    var rec = ridHits[0].Value;
+                    bool attrConflict = (!string.IsNullOrEmpty(node.type) && rec.Type.ToString() != node.type)
+                        || (!string.IsNullOrEmpty(node.aid) && !string.IsNullOrEmpty(rec.AutoId) && rec.AutoId != node.aid);
+                    if (attrConflict)
+                        return node with { unmatched = true, alignment = "unmatched", alignment_reason = "runtime_id_conflict", alignment_basis = "runtime_id" };
+                    return node with { id = ridHits[0].Key, snapshot = currentGen, unmatched = false, alignment = "matched", alignment_reason = null, alignment_basis = "runtime_id" };
+                }
+
+                // No RuntimeId match in current generation recipes.
+                if (!string.IsNullOrEmpty(node.type) && (!string.IsNullOrEmpty(node.aid) || !string.IsNullOrEmpty(node.name)))
+                {
+                    var weakCheck = recipes.Where(entry => entry.Value.Type.ToString() == node.type
+                        && (!string.IsNullOrEmpty(node.aid) ? entry.Value.AutoId == node.aid
+                            : !string.IsNullOrEmpty(node.name) && entry.Value.Name == node.name)).Take(2).ToArray();
+                    if (weakCheck.Any(entry => !string.IsNullOrEmpty(entry.Value.RuntimeId)))
+                        return node with { unmatched = true, alignment = "unmatched", alignment_reason = "runtime_id_conflict", alignment_basis = "runtime_id" };
+                    if (weakCheck.Length == 1)
+                    {
+                        string weakBasis = !string.IsNullOrEmpty(node.aid) ? "weak_aid" : "weak_name";
+                        return node with { id = weakCheck[0].Key, snapshot = currentGen, unmatched = false, alignment = "matched", alignment_reason = null, alignment_basis = weakBasis };
+                    }
+                    if (weakCheck.Length > 1)
+                        return node with { unmatched = true, alignment = "unmatched", alignment_reason = "ambiguous", alignment_basis = "weak" };
+                }
+                return node with { unmatched = true, alignment = "unmatched", alignment_reason = "no_match", alignment_basis = "runtime_id" };
+            }
+
+            // RuntimeId is genuinely absent on the event node: fall back to weak matching and mark basis.
+            if (string.IsNullOrEmpty(node.type) || (string.IsNullOrEmpty(node.aid) && string.IsNullOrEmpty(node.name)))
+                return node with { unmatched = true, alignment = "not_attempted", alignment_reason = "missing_attributes", alignment_basis = null };
+
             var hits = recipes.Where(entry => entry.Value.Type.ToString() == node.type
                 && (!string.IsNullOrEmpty(node.aid) ? entry.Value.AutoId == node.aid
                     : !string.IsNullOrEmpty(node.name) && entry.Value.Name == node.name)).Take(2).ToArray();
-            return hits.Length == 1 ? node with { id = hits[0].Key, snapshot = snapshotGeneration, unmatched = false } : node;
+            string basis = !string.IsNullOrEmpty(node.aid) ? "weak_aid" : "weak_name";
+            return hits.Length switch
+            {
+                1 => node with { id = hits[0].Key, snapshot = currentGen, unmatched = false, alignment = "matched", alignment_reason = null, alignment_basis = basis },
+                0 => node with { unmatched = true, alignment = "unmatched", alignment_reason = "no_match", alignment_basis = basis },
+                _ => node with { unmatched = true, alignment = "unmatched", alignment_reason = "ambiguous", alignment_basis = basis }
+            };
         }
-        catch { return node; }
+        catch { return node with { unmatched = true, alignment = "not_attempted", alignment_reason = "align_error", alignment_basis = null }; }
     }
 
-    void Publish(Watch watch, DateTimeOffset ts, string kind, NodeInfo node, object? change, string confidence)
+    void Publish(Watch watch, DateTimeOffset ts, string kind, NodeInfo? node, object? change, string confidence, WatchedWindow? itemWindow = null, long? enqueueGen = null, long? enqueueHwnd = null, bool crossedGeneration = false)
     {
         if (!watch.Kinds.Contains(kind)) return;
-        node = Align(watch, node);
-        if (node.unmatched) watch.Unmatched++;
+        if (node is not null)
+        {
+            node = Align(watch, node, enqueueGen, enqueueHwnd, crossedGeneration);
+            if (node.unmatched) watch.Unmatched++;
+        }
         if (watch.Journal.Count == JournalLimit) watch.Evicted = watch.Journal.Dequeue().seq;
-        watch.Journal.Enqueue(new Item(++watch.Seq, ts, kind, watch.Window, node, change, confidence));
+        watch.Journal.Enqueue(new Item(++watch.Seq, ts, kind, itemWindow ?? watch.Window, node, change, confidence));
     }
 
     static object? ObservedValue(Raw raw)
@@ -529,7 +831,7 @@ public partial class Engine
         }
         if (node.runtime_id is null)
         {
-            Publish(watch, raw.ts, raw.kind, node, new { property }, "direct");
+            Publish(watch, raw.ts, raw.kind, node, new { property }, "direct", enqueueGen: raw.EnqueueGeneration, enqueueHwnd: raw.EnqueueWindowHwnd);
             if (!keepForIdentity) ReleaseElement(raw.sender, watch.Root, win, lastSnapshotWindow);
             return;
         }
@@ -538,12 +840,13 @@ public partial class Engine
         if (!keepForIdentity) ReleaseElement(raw.sender, watch.Root, win, lastSnapshotWindow);
         if (watch.Pending.TryGetValue(key, out var old))
         {
-            watch.Pending[key] = old with { After = value, Ts = raw.ts, Count = old.Count + 1 };
+            bool crossed = old.CrossedGeneration || old.EnqueueGeneration != raw.EnqueueGeneration || old.EnqueueWindowHwnd != raw.EnqueueWindowHwnd;
+            watch.Pending[key] = old with { After = value, Ts = raw.ts, Count = old.Count + 1, CrossedGeneration = crossed };
             watch.Coalesced++;
             return;
         }
         watch.Values.TryGetValue((node.runtime_id, property), out var before);
-        watch.Pending[key] = new Pending(node, raw.kind, property, before, value, raw.ts, 1);
+        watch.Pending[key] = new Pending(node, raw.kind, property, before, value, raw.ts, 1, raw.EnqueueGeneration, raw.EnqueueWindowHwnd, false);
     }
 
     void Flush(Watch watch)
@@ -555,21 +858,22 @@ public partial class Engine
             if (item.After is not null) change["after"] = item.After;
             if (watch.Values.Count >= JournalLimit) watch.Values.Clear();
             if (item.Node.runtime_id is string key) watch.Values[(key, item.Property)] = item.After;
-            Publish(watch, item.Ts, item.Kind, item.Node, change, item.Count > 1 ? "merged" : "direct");
+            Publish(watch, item.Ts, item.Kind, item.Node, change, item.Count > 1 ? "merged" : "direct",
+                enqueueGen: item.EnqueueGeneration, enqueueHwnd: item.EnqueueWindowHwnd, crossedGeneration: item.CrossedGeneration);
         }
         watch.Pending.Clear();
-        if ((watch.LastStructure ?? watch.LastIdentitySignal) is Raw raw)
+        if ((watch.LastStructure ?? watch.LastIdentitySignal) is Raw raw && watch.Root is not null)
         {
             var old = watch.Tree;
             var tree = EventTree(watch.Root);
             foreach (var pair in tree.Where(pair => !old.ContainsKey(pair.Key)))
-                Publish(watch, raw.ts, "appear", pair.Value, new { after = pair.Value }, "reconciled");
+                Publish(watch, raw.ts, "appear", pair.Value, new { after = pair.Value }, "reconciled", enqueueGen: raw.EnqueueGeneration, enqueueHwnd: raw.EnqueueWindowHwnd);
             foreach (var pair in old.Where(pair => !tree.ContainsKey(pair.Key)))
-                Publish(watch, raw.ts, "gone", pair.Value, new { before = pair.Value }, "reconciled");
+                Publish(watch, raw.ts, "gone", pair.Value, new { before = pair.Value }, "reconciled", enqueueGen: raw.EnqueueGeneration, enqueueHwnd: raw.EnqueueWindowHwnd);
             if (watch.LastStructure is Raw source)
             {
                 Publish(watch, source.ts, "structure", Describe(source.sender), new { notifications = watch.StructureCount },
-                    watch.StructureCount > 1 ? "merged" : "direct");
+                    watch.StructureCount > 1 ? "merged" : "direct", enqueueGen: source.EnqueueGeneration, enqueueHwnd: source.EnqueueWindowHwnd);
                 watch.Coalesced += watch.StructureCount - 1;
             }
             watch.Tree = tree;
@@ -589,7 +893,11 @@ public partial class Engine
         foreach (var watch in watches.Values.ToArray())
         {
             if (now >= watch.Expires) { StopWatch(watch, "EVENTS_LEASE_EXPIRED"); continue; }
-            if (!WindowAlive(watch)) { StopWatch(watch, "EVENTS_TARGET_GONE"); continue; }
+            if (watch.Root is not null && !watch.SubtreeDetached && !WindowAlive(watch))
+            {
+                if (!watch.HasDesktop) { StopWatch(watch, "EVENTS_TARGET_GONE"); continue; }
+                DetachSubtreeEvents(watch, deactivate: false);
+            }
             for (int i = 0; i < 32 && watch.Inbox.TryDequeue(out var raw); i++)
             {
                 Interlocked.Decrement(ref watch.Queued);
@@ -598,10 +906,12 @@ public partial class Engine
             }
             if (watch.FlushAt is DateTimeOffset deadline && now >= deadline && watch.Inbox.IsEmpty) Flush(watch);
         }
+        DrainDesktopEvents();
     }
 
     void DisposeEvents()
     {
         foreach (var watch in watches.Values.ToArray()) StopWatch(watch, "EVENTS_UNSUBSCRIBED");
+        desktopWatcher.Dispose();
     }
 }

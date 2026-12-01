@@ -2,7 +2,7 @@
 
 # orca-uia
 
-**0.6.0** · [中文](README.zh-CN.md)
+**0.7.0** · [中文](README.zh-CN.md)
 
 **Pattern-first, zero-mouse Windows UI Automation MCP server for AI agents.**
 
@@ -74,8 +74,13 @@ Register the executable as a stdio MCP server:
 ```
 
 - `examples/cordis.patch.example.yml` is the same thing for the DeepSeek Harness bundle format.
-- `clients/uia-driver.cjs` is a tiny scripted driver for testing without an agent: give it a JSON job (`{ "title": "window title", "steps": [{ "tool": "app_snapshot", "args": {} }] }`), it spawns the server, runs the steps and prints the receipts. Point it at your build with `ORCA_UIA_EXE`.
+- `clients/uia-driver.cjs` is a tiny scripted driver for testing without an agent: give it a JSON job (`{ "title": "window title", "steps": [{ "tool": "app_snapshot", "args": {} }] }`), it spawns the server, runs the steps and prints the receipts. Point it at your build with `ORCA_UIA_EXE` (or it checks `./orca-uia.exe` and `dist/win-x64/orca-uia.exe`).
 - Full parameter, response, element-ID-scope and error-code reference: [docs/mcp-contract.md](docs/mcp-contract.md).
+
+### 4. Knowledge Layer & Dependency Boundaries
+
+- **Single-file server (`dist/win-x64/orca-uia.exe`)**: Bundles the .NET 8 Windows runtime and FlaUI 5.0 / UIA3 dependencies (`--self-contained`, `PublishSingleFile=true`). Runs standalone with no external .NET installation.
+- **Knowledge Layer (`knowledge/cli.mjs`, optional)**: Provides local SQLite storage, evidence-constrained skill compilation, multi-step `run-skill` execution, and acceptance suites (`step-readback-accept`, `skill-accept`, `refute-accept`, `path-accept`, `ancestry-accept`). Requires **Node.js 24+** (`node:sqlite`) and an external `orca-uia.exe` collector (discovered via `--exe`, `ORCA_UIA_EXE`, `dist/win-x64/orca-uia.exe`, `./orca-uia.exe`, or `src/bin/Release/net8.0-windows/orca-uia.exe`); UI acceptance suites also invoke `pwsh`. See [knowledge/README.md](knowledge/README.md).
 
 ---
 
@@ -88,9 +93,9 @@ Register the executable as a stdio MCP server:
 | `app_warmup` | Poll descendant node count until a lazily-built Electron/Chromium AX tree stabilizes | `min_nodes`, `timeout_ms` |
 | `app_window` | List, show, hide, or focus top-level `HWND`s — including hidden/tray windows invisible to UIA | `action` (`list\|show\|hide\|focus`), `pid`, `title_contains`, `class_contains` |
 | `app_cdp` | Drive Chromium/Electron `contenteditable` editors & DOM directly via DevTools Protocol (zero OS input) | `action` (`targets\|eval\|focus\|insert_text\|clear\|click\|wait_for\|key`), `port`, `selector`, `text` |
-| `app_snapshot` | Dump the visible control tree as compact text with snapshot-scoped IDs (`e1`, `e2`...) and state flags. Optional `since` (an event cursor) returns a JSON delta of appeared, gone, and property changes instead of that text | `interactive_only`, `max_nodes`, `since` |
-| `app_events` | Subscribe to window-scoped UIA events, then poll a cursor, inspect status, or unsubscribe (at most 4 active leases) | `action` (`subscribe\|poll\|status\|unsubscribe`), `window`, `kinds`, `subscription_id`, `since` |
-| `app_act` | Execute a single action or a multi-step `steps[]` sequence by snapshot ID or live selector, returning post-state & diff. `set_value` takes optional `unit` (`auto` / `native` / `percent`) and checks trackbar writes against the control's own position | `id` or `target`, `action` (`click\|set_value\|type\|press\|toggle`), `input` (`pattern\|physical`), `unit`, `steps[]`, `changes` |
+| `app_snapshot` | Dump the visible control tree as compact text with snapshot-scoped IDs (`e1`, `e2`...) and `max_depth` header, optional opt-in read-only window-rooted ancestry evidence (`include_ancestry=true`, full snapshots only), or poll JSON delta via `since` | `interactive_only`, `max_nodes`, `breadth_first`, `skip_zero_rect`, `include_ancestry`, `ancestry_max_depth`, `ancestry_max_bytes`, `since` |
+| `app_events` | Subscribe to window-scoped UIA events (or opt-in `window_opened` for the attached PID), poll a cursor, inspect status, or unsubscribe (at most 4 active leases) | `action` (`subscribe\|poll\|status\|unsubscribe`), `window`, `kinds`, `subscription_id`, `since`, `limit`, `max_bytes` |
+| `app_act` | Execute a single action or a multi-step `steps[]` sequence by generation-qualified snapshot ID, window-rooted complete `path` selector (`FindAllChildren` level-by-level, strict unique match), or live selector, returning pre-action `resolved` identity, post-state & diff. `set_value` takes optional `unit` (`auto` / `native` / `percent`) and checks trackbar writes against the control's own position | `id`, `path` (mutually exclusive with `id`/ordinary selectors), or `target`, `action` (`click\|set_value\|type\|press\|toggle`), `input` (`pattern\|physical`), `unit`, `steps[]`, `changes` |
 | `app_wait` | Wait until an element whose name contains a substring appears or disappears | `name_contains`, `state` (`appear\|gone`), `timeout_ms` |
 | `app_shot` | Capture a PNG of a single window (`PrintWindow` with `PW_RENDERFULLCONTENT`) for vision fallback | `path`, `title_contains`, `pid` |
 
@@ -157,9 +162,9 @@ One trap in the setup: if the driven window happens to be in front when the sent
 ## Architecture & Known Boundaries
 
 - **Single STA Thread + Message Pump:** `Program.cs` reads `stdin` on a dedicated reader thread and dispatches all UIA3/COM calls on one STA worker thread with an explicit Win32 `PeekMessage`/`DispatchMessage` pump, preventing cross-apartment COM timeouts.
-- **Structured Errors:** Failures return `{ "error": "<CODE>", "message": "...", "hint": "..." }` (`NOT_FOUND`, `AMBIGUOUS_MATCH`, `UNKNOWN_ID`, `UNSUPPORTED_PATTERN`, `CDP_UNAVAILABLE`, etc.) so agents can self-correct deterministically. Event subscriptions add `EVENTS_BUSY`, `EVENTS_UNKNOWN_SUBSCRIPTION`, `EVENTS_BAD_CURSOR`, `EVENTS_CURSOR_STALE`, `EVENTS_MAX_BYTES`, `EVENTS_LEASE_EXPIRED`, `EVENTS_TARGET_GONE`, `EVENTS_UNSUBSCRIBED`, and `EVENTS_CLEANUP_FAILED`.
+- **Structured Errors:** Failures return `{ "error": "<CODE>", "message": "...", "hint": "..." }` (`NOT_FOUND`, `AMBIGUOUS_MATCH`, `UNKNOWN_ID`, `STALE_ID`, `UNSUPPORTED_PATTERN`, `VALUE_OUT_OF_RANGE`, `VALUE_READBACK_MISMATCH`, `NO_GROUND_TRUTH`, `CDP_UNAVAILABLE`, etc.) so agents can self-correct deterministically. Event subscriptions add `EVENTS_BUSY`, `EVENTS_UNKNOWN_SUBSCRIPTION`, `EVENTS_BAD_CURSOR`, `EVENTS_CURSOR_STALE`, `EVENTS_MAX_BYTES`, `EVENTS_LEASE_EXPIRED`, `EVENTS_TARGET_GONE`, `EVENTS_UNSUBSCRIBED`, `EVENTS_CLEANUP_FAILED`, and `EVENTS_WATCHER_FAILED`.
 - **`set_value` ground truth:** `unit` is `auto` (default, treated as `native`), `native` (the control's own Min..Max), or `percent` (0..100). Any other value is `BAD_ARGS`. A Win32 trackbar's ValuePattern speaks percent, so a native write is converted from the control's range and checked with `TBM_GETPOS`. A miss is `VALUE_READBACK_MISMATCH`, a value outside the range is `VALUE_OUT_OF_RANGE`, and a degenerate trackbar range (`Max <= Min`) on a slider-like control, or numeric `unit="native"` on a percent-only slider with no readable position and no RangeValuePattern, is `NO_GROUND_TRUTH`.
-- **Snapshot IDs are scoped to the latest snapshot.** They are re-resolved server-side, but a new snapshot restarts numbering at `e1`: an old ID that happens to name an existing entry will resolve to the *new* entry with that number. Discard IDs after a snapshot, or use a live selector (`{type, name, name_contains, aid}`).
+- **Snapshot IDs & Window-Rooted Path Selectors:** Snapshot IDs are scoped to `snapshot_generation` and collector instance (bare `eN` is rejected by default since `0.7.0`; pass `qualified_id` or `snapshot_generation`). Optional `app_act` `path` selectors walk `FindAllChildren` level-by-level against the currently attached window, require `completeness: "complete"` and current `snapshot_generation`, forbid mixing with `id` or ordinary selector fields (`BAD_ARGS`), reject partial chains (`PATH_INCOMPLETE`), unreadable live edges (`PATH_UNREADABLE_EDGE`), cross-window HWNDs (`WINDOW_MISMATCH`), budget exhaustion (`PATH_BUDGET_EXCEEDED`), and same-path ambiguity (`AMBIGUOUS_MATCH`) with zero-action receipts (`resolved: null` + `resolve_failure`). Note that virtualized/unrealized controls (e.g. offscreen Explorer/Chromium virtual lists) are absent from the live UIA tree (`NOT_FOUND`) and cannot prove absence. `window_opened` light skeletons remain read-only and have no addressable IDs.
 - **Known Windows Boundaries:**
   - **UIPI:** A Medium-IL `orca-uia` process cannot control elevated (Administrator) windows without `uiAccess` signing. The failure looks like an empty tree, not an error.
   - **Electron Editors:** `contenteditable` boxes ignore UIA `ValuePattern` and have no `HWND`; start the target with `--remote-debugging-port=<port>` and use `app_cdp`.

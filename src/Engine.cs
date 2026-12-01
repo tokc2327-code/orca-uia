@@ -9,6 +9,8 @@
 // sandbox is Linux). Expect to fix a few API-name compile errors on first build.
 using System.Diagnostics;
 using System.Drawing;
+using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -22,11 +24,15 @@ using FlaUI.UIA3;
 
 namespace OrcaUia;
 
+public sealed record ToolOutput(string Text, JsonNode? StructuredContent = null);
+
 public class ToolError : Exception
 {
     public string Code { get; }
     public string? Hint { get; }
-    public ToolError(string code, string message, string? hint = null) : base(message) { Code = code; Hint = hint; }
+    public JsonObject? Details { get; }
+    public ToolError(string code, string message, string? hint = null, JsonObject? details = null)
+        : base(message) { Code = code; Hint = hint; Details = details; }
 }
 
 // Win32 access for what UIA cannot reach: hidden windows, and edit controls whose
@@ -141,6 +147,7 @@ internal static class NativeWin
     public const uint TBM_GETPOS = 0x0400, TBM_GETRANGEMIN = 0x0401, TBM_GETRANGEMAX = 0x0402, TBM_GETLINESIZE = 0x0418;
     public static int TrackBarQuery(IntPtr h, uint msg) => SendMessage(h, msg, IntPtr.Zero, IntPtr.Zero).ToInt32();
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
     public struct RECT { public int L, T, R, B; }
 
@@ -164,6 +171,10 @@ public class Recipe
     public string? AutoId;
     public string? Name;
     public string? Anchor; // nearest named ancestor
+    public string? RuntimeId;
+    public long Generation;
+    public long WindowHwnd;
+    public string CollectorInstanceId = "";
 }
 
 public partial class Engine : IDisposable
@@ -173,6 +184,55 @@ public partial class Engine : IDisposable
     FlaUI.Core.EventHandlers.FocusChangedEventHandlerBase? focusWarmupHandler;
     readonly Dictionary<string, Recipe> recipes = new();
     int idCounter;
+    WatchedWindow? attachedIdentity;
+    readonly string collectorInstanceId = Guid.NewGuid().ToString("N");
+    long captureSeq;
+    public string NegotiatedProtocolVersion { get; set; } = "2025-03-26";
+
+    // Ruling #1 (0.7.0): bare eN (without snapshot generation/instance qualification) is rejected by default.
+    // Temporary migration escape hatch: ORCA_UIA_ALLOW_BARE_ID=1 (will be removed in the next version),
+    // unless ORCA_UIA_REJECT_BARE_ID=1 or per-request require_generation=true explicitly enforces rejection.
+    static bool AllowBareIdByMigrationEnv =>
+        string.Equals(Environment.GetEnvironmentVariable("ORCA_UIA_ALLOW_BARE_ID"), "1", StringComparison.Ordinal);
+
+    static bool RejectBareIdByDefault =>
+        string.Equals(Environment.GetEnvironmentVariable("ORCA_UIA_REJECT_BARE_ID"), "1", StringComparison.Ordinal)
+        || !AllowBareIdByMigrationEnv;
+
+    // Ruling #2 (0.7.0): Resolve(id) keeps default fallback when snapshot AutomationId disappears in the live tree
+    // and always records automation_id_fallback / match_basis; ORCA_UIA_STRICT_AUTOID=1 enables strict mode.
+    static bool StrictAutoIdByDefault =>
+        string.Equals(Environment.GetEnvironmentVariable("ORCA_UIA_STRICT_AUTOID"), "1", StringComparison.Ordinal);
+
+    sealed record BuildFingerprint(string Version, string Configuration, string GitHead, string GitDirty, bool? GitDirtyBool, string SourceSha256, JsonObject FileHashesJson, string BuildLabel);
+    static readonly BuildFingerprint BuildInfo = LoadBuildFingerprint();
+
+    static BuildFingerprint LoadBuildFingerprint()
+    {
+        var asm = Assembly.GetExecutingAssembly();
+        var version = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "0.0.0";
+        var meta = asm.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .GroupBy(a => a.Key, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First().Value ?? "", StringComparer.Ordinal);
+        string cfg = meta.GetValueOrDefault("OrcaUiaBuildConfig", "Unknown");
+        string gitHead = meta.GetValueOrDefault("OrcaUiaGitHead", "unknown");
+        string gitDirty = meta.GetValueOrDefault("OrcaUiaGitDirty", "unknown");
+        bool? gitDirtyBool = gitDirty == "true" ? true : (gitDirty == "false" ? false : null);
+        string rawHashes = meta.GetValueOrDefault("OrcaUiaSrcFileHashes", "");
+        var fileHashesJson = new JsonObject();
+        foreach (var part in rawHashes.Split('|', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = part.IndexOf('=');
+            if (eq > 0) fileHashesJson[part[..eq]] = part[(eq + 1)..].ToLowerInvariant();
+        }
+        var canonical = string.Join("\n", fileHashesJson.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => $"{kv.Key}={kv.Value?.GetValue<string>()}"));
+        var srcSha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+        var headShort = gitHead.Length >= 8 ? gitHead[..8] : gitHead;
+        var dirtyTag = gitDirty == "true" ? "-dirty" : (gitDirty == "false" ? "" : "-untracked");
+        var buildLabel = $"{cfg.ToLowerInvariant()}|{version}|{headShort}{dirtyTag}|src:{srcSha[..12]}";
+        return new BuildFingerprint(version, cfg, gitHead, gitDirty, gitDirtyBool, srcSha, fileHashesJson, buildLabel);
+    }
 
     void EnsureFocusWarmup()
     {
@@ -195,19 +255,21 @@ public partial class Engine : IDisposable
         return cr;
     }
 
-    public string Dispatch(string tool, JsonObject a) => tool switch
+    public string Dispatch(string tool, JsonObject a) => DispatchWithMeta(tool, a).Text;
+
+    public ToolOutput DispatchWithMeta(string tool, JsonObject a) => tool switch
     {
-        "app_attach" => Attach(a),
-        "app_launch" => Launch(a),
-        "app_warmup" => Warmup(a),
-        "app_window" => Window(a),
-        "app_cdp" => Cdp(a),
-        "app_snapshot" => a["since"] is null ? Snapshot(a) : SnapshotDelta(a),
-        "app_events" => Events(a),
-        "app_act" => Act(a),
-        "app_wait" => Wait(a),
-        "app_shot" => Shot(a),
-        _ => throw new ToolError("UNKNOWN_TOOL", tool)
+        "app_attach" => new ToolOutput(Attach(a)),
+        "app_launch" => new ToolOutput(Launch(a)),
+        "app_warmup" => new ToolOutput(Warmup(a)),
+        "app_window" => new ToolOutput(Window(a)),
+        "app_cdp" => new ToolOutput(Cdp(a)),
+        "app_snapshot" => a["since"] is null ? SnapshotWithMeta(a) : SnapshotDeltaWithMeta(a),
+        "app_events" => EventsWithMeta(a),
+        "app_act" => ActWithMeta(a),
+        "app_wait" => new ToolOutput(Wait(a)),
+        "app_shot" => new ToolOutput(Shot(a)),
+        _ => throw new ToolError("UNKNOWN_TOOL", $"Tool '{tool}' is not registered.", "Call tools/list and use one of the tool names returned by the server.")
     };
 
     // ---------- attach / launch ----------
@@ -283,38 +345,57 @@ public partial class Engine : IDisposable
         return cur;
     }
 
+    const string ZeroNodesPreloadWarning = "窗口已附加,本轮预加载未观察到 UIA 节点。请先核对返回的 HWND;若窗口正确且已可见,用全量 app_snapshot 复查。";
+
     string Attach(JsonObject a)
     {
         var title = a["title_contains"]?.GetValue<string>();
         var pid = a["pid"]?.GetValue<int>();
-        if (title == null && pid == null) throw new ToolError("BAD_ARGS", "need title_contains or pid");
-        win = FindWindow(pid, title) ?? throw new ToolError("WINDOW_NOT_FOUND", "no top-level window matched",
-            "windows under 80x60 are ignored (tray stubs, IME windows); if the app is minimized to the tray, open its window first");
-        recipes.Clear();
+        if (title == null && pid == null) throw new ToolError("BAD_ARGS", "Neither title_contains nor pid was provided.", "Pass title_contains or pid; call app_window with action=\"list\" to inspect available windows.");
+        win = FindWindow(pid, title) ?? throw new ToolError("WINDOW_NOT_FOUND", "No matching UIA top-level window was found.",
+            "Call app_window with action=\"list\" to verify pid and title_contains. Note that app_window lists Win32 EnumWindows (including hidden windows; total count, up to 20 items), whereas app_attach only searches UIA desktop direct children (not filtered by IsWindowVisible), so the two lists can differ.");
+        long gen = AdvanceGeneration(clearRecipes: true, clearLastSnapshot: true);
+        IntPtr hw = IntPtr.Zero;
+        try { hw = new IntPtr(win.Properties.NativeWindowHandle.ValueOrDefault); } catch (Exception) { }
         // Attaching to a window someone else started: make it non-activating too, so UIA pattern
         // actions cannot pull the foreground away from whoever is typing.
         if (a["foreground_policy"]?.GetValue<string>() != "allow")
         {
-            IntPtr hw = IntPtr.Zero;
-            try { hw = new IntPtr(win.Properties.NativeWindowHandle.ValueOrDefault); } catch (Exception) { }
             NativeWin.MakeNonActivating(hw, out _);
         }
         // Subscribing to UIA events makes UiaClientsAreListening() true -> Chromium builds its tree.
         EnsureFocusWarmup();
         var sw = Stopwatch.StartNew();
-        int nodes = (a["preload"]?.GetValue<bool>() ?? true) ? Preload(a["preload_ms"]?.GetValue<int>() ?? 1500) : 0;
-        return Json(new
+        bool preloadSampled = a["preload"]?.GetValue<bool>() ?? true;
+        int? nodes = preloadSampled ? Preload(a["preload_ms"]?.GetValue<int>() ?? 1500) : null;
+        long preloadMs = sw.ElapsedMilliseconds;
+        int[]? rect = null;
+        if (hw != IntPtr.Zero && NativeWin.GetWindowRect(hw, out var rc))
+            rect = new[] { rc.L, rc.T, rc.R - rc.L, rc.B - rc.T };
+        int attachedPid = win.Properties.ProcessId.ValueOrDefault;
+        string? attachedTitle = win.Properties.Name.ValueOrDefault;
+        attachedIdentity = attachedPid > 0 ? new WatchedWindow(attachedPid, attachedTitle, hw.ToInt64()) : null;
+        var res = new JsonObject
         {
-            attached = win.Properties.Name.ValueOrDefault,
-            pid = win.Properties.ProcessId.ValueOrDefault,
-            nodes,
-            preload_ms = sw.ElapsedMilliseconds
-        });
+            ["attached"] = attachedTitle,
+            ["pid"] = attachedPid,
+            ["hwnd"] = "0x" + hw.ToString("X"),
+            ["rect"] = rect is null ? null : new JsonArray(rect[0], rect[1], rect[2], rect[3]),
+            ["nodes"] = nodes is int n ? (JsonNode)n : null,
+            ["preload_sampled"] = preloadSampled,
+            ["preload_ms"] = preloadMs,
+            ["collector_instance_id"] = collectorInstanceId,
+            ["snapshot_generation"] = gen,
+            ["snapshot_token"] = $"g{gen}:{collectorInstanceId}"
+        };
+        if (preloadSampled && nodes == 0)
+            res["warning"] = ZeroNodesPreloadWarning;
+        return res.ToJsonString();
     }
 
     string Launch(JsonObject a)
     {
-        var path = a["path"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "path required");
+        var path = a["path"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "The required path argument is missing.", "Pass the executable's absolute path in path.");
         var args = a["args"]?.GetValue<string>() ?? "";
         // For Electron/Chromium hosts you start yourself, this makes the AX tree eager.
         // Only Chromium-based hosts understand the flag; anything else treats it as a file
@@ -332,7 +413,8 @@ public partial class Engine : IDisposable
             var w = FindWindow(title == null ? proc.Id : null, title);
             if (w != null)
             {
-                win = w; recipes.Clear();
+                win = w; attachedIdentity = null;
+                long gen = AdvanceGeneration(clearRecipes: true, clearLastSnapshot: true);
                 EnsureFocusWarmup();
                 // Report the window owner's pid, not the launcher's: launchers (and
                 // packaged apps) exit at once and a different process owns the window.
@@ -344,20 +426,37 @@ public partial class Engine : IDisposable
                 // The app has just activated itself; hand the keyboard straight back to whoever
                 // had it. Once only: the window is made non-activating so it will not grab again,
                 // which is what used to make it flicker front/back on every step.
+                IntPtr hw = IntPtr.Zero;
+                try { hw = new IntPtr(w.Properties.NativeWindowHandle.ValueOrDefault); } catch (Exception) { }
                 bool keepForeground = a["foreground_policy"]?.GetValue<string>() == "allow";
                 bool noActivate = false;
                 if (!keepForeground)
                 {
-                    IntPtr hw = IntPtr.Zero;
-                    try { hw = new IntPtr(w.Properties.NativeWindowHandle.ValueOrDefault); } catch (Exception) { }
                     noActivate = NativeWin.MakeNonActivating(hw, out _);
                     NativeWin.ForceForeground(fgBefore);
                 }
-                int preloaded = Preload(a["preload_ms"]?.GetValue<int>() ?? 1500);
+                bool preloadSampled = a["preload"]?.GetValue<bool>() ?? true;
+                int? preloaded = preloadSampled ? Preload(a["preload_ms"]?.GetValue<int>() ?? 1500) : null;
                 // The app's first window can still activate during its own startup; one more
                 // hand-back, and only if the foreground really moved.
                 if (!keepForeground) NativeWin.ForceForeground(fgBefore);
-                return Json(new { launched = true, pid = ownerPid, launcher_pid = proc.Id, window = ownerName, nodes = preloaded, non_activating = noActivate });
+                var res = new JsonObject
+                {
+                    ["launched"] = true,
+                    ["pid"] = ownerPid,
+                    ["launcher_pid"] = proc.Id,
+                    ["hwnd"] = "0x" + hw.ToString("X"),
+                    ["window"] = ownerName,
+                    ["nodes"] = preloaded is int n ? (JsonNode)n : null,
+                    ["preload_sampled"] = preloadSampled,
+                    ["non_activating"] = noActivate,
+                    ["collector_instance_id"] = collectorInstanceId,
+                    ["snapshot_generation"] = gen,
+                    ["snapshot_token"] = $"g{gen}:{collectorInstanceId}"
+                };
+                if (preloadSampled && preloaded == 0)
+                    res["warning"] = ZeroNodesPreloadWarning;
+                return res.ToJsonString();
             }
             // Launcher exited without a title to search by: it handed off (UWP, or an
             // existing browser main process took the request). Fail fast instead of
@@ -416,15 +515,15 @@ public partial class Engine : IDisposable
                 targets = pages.Select(t => new { title = (string?)t["title"] ?? "", url = (string?)t["url"] })
             });
         if (pick == null)
-            throw new ToolError("CDP_NO_TARGET", "no page target matched", "call app_cdp with action:\"targets\"");
+            throw new ToolError("CDP_NO_TARGET", "No page target matched the supplied filters.", "Call app_cdp with action=\"targets\" to list pages, then pass a matching url_contains or title_contains.");
 
         var wsUrl = (string?)pick["webSocketDebuggerUrl"];
-        if (wsUrl == null) throw new ToolError("CDP_NO_TARGET", "target has no webSocketDebuggerUrl", null);
+        if (wsUrl == null) throw new ToolError("CDP_NO_TARGET", "The selected page target has no WebSocket debugger URL.", "Restart the app with --remote-debugging-port enabled, then call app_cdp with action=\"targets\" to inspect available pages.");
 
         using var ws = new System.Net.WebSockets.ClientWebSocket();
         var cts = new System.Threading.CancellationTokenSource(timeoutMs);
         try { ws.ConnectAsync(new Uri(wsUrl), cts.Token).GetAwaiter().GetResult(); }
-        catch (Exception e) { throw new ToolError("CDP_CONNECT", "websocket connect failed: " + e.Message, null); }
+        catch (Exception e) { throw new ToolError("CDP_CONNECT", "The DevTools WebSocket connection failed: " + e.Message, "Call app_cdp with action=\"targets\" to confirm the page is still available, then restart the app with remote debugging enabled if needed."); }
 
         int nextId = 0;
         JsonObject Call(string method, JsonObject prms)
@@ -457,7 +556,7 @@ public partial class Engine : IDisposable
                 ["expression"] = expr, ["returnByValue"] = true, ["awaitPromise"] = true
             });
             if (node["error"] is JsonObject err)
-                throw new ToolError("CDP_ERROR", err.ToJsonString(), null);
+                throw new ToolError("CDP_ERROR", err.ToJsonString(), "Check the DevTools method and its parameters against the current page, then call app_cdp with a valid action and arguments.");
             var res = node["result"] as JsonObject;
             if (res?["exceptionDetails"] is JsonObject exc)
                 return "EXC " + ((string?)exc["text"] ?? "");
@@ -492,13 +591,13 @@ public partial class Engine : IDisposable
             }
             case "eval":
             {
-                var expr = a["expression"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "expression required");
+                var expr = a["expression"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "The required expression argument is missing.", "Pass a JavaScript expression in expression for app_cdp action=\"eval\".");
                 return Json(new { ok = true, value = JsEval(expr) });
             }
             case "insert_text":
             case "type":
             {
-                var text = a["text"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "text required");
+                var text = a["text"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "The required text argument is missing.", "Pass the text to insert in text.");
                 if (FocusEditor() == "NOTFOUND" && text.Length > 0)
                     throw new ToolError("CDP_NO_EDITOR", "no element matched " + sel,
                         "pass selector, e.g. [contenteditable=\"true\"] or textarea");
@@ -560,8 +659,7 @@ public partial class Engine : IDisposable
                 return Json(new { ok = true, action = "key", key, input = "renderer" });
             }
             default:
-                throw new ToolError("BAD_ARGS", "action must be targets|eval|focus|insert_text|type|clear|click|wait_for|key",
-                    "needs the app restarted with --remote-debugging-port");
+                throw new ToolError("BAD_ARGS", "The requested app_cdp action is not supported.", "Set action to targets, eval, focus, insert_text, clear, click, wait_for, or key.");
         }
     }
 
@@ -622,8 +720,8 @@ public partial class Engine : IDisposable
             });
 
         var best = hits.FirstOrDefault()
-            ?? throw new ToolError("WINDOW_NOT_FOUND", "no hwnd matched (hidden windows are included)",
-                "call app_window with action:\"list\" to see every top-level window of that process");
+            ?? throw new ToolError("WINDOW_NOT_FOUND", "No matching Win32 top-level window was found.",
+                "Call app_window with action=\"list\" using the same pid, title_contains, or class_contains filters to verify matching Win32 EnumWindows entries (hidden windows are included; total count, up to 20 items).");
         bool before = best.Visible;
         // Showing a window is not a reason to take the keyboard away from whoever is typing.
         // Default: show without activating, then sink to the bottom of the z-order. Only an
@@ -647,7 +745,7 @@ public partial class Engine : IDisposable
             AssertForegroundAllowed(a, "app_window.focus");
             NativeWin.SetForegroundWindow(best.H);
         }
-        else throw new ToolError("BAD_ARGS", "action must be list|show|hide|focus");
+        else throw new ToolError("BAD_ARGS", "The requested app_window action is not supported.", "Set action to \"list\", \"show\", \"hide\", or \"focus\".");
 
         Thread.Sleep(a["settle_ms"]?.GetValue<int>() ?? 400);
         NativeWin.GetWindowRect(best.H, out var after);
@@ -674,7 +772,7 @@ public partial class Engine : IDisposable
     string Shot(JsonObject a)
     {
         var path = a["path"]?.GetValue<string>()
-            ?? throw new ToolError("BAD_ARGS", "path required", "absolute path of the .png to write, e.g. C:/tmp/win.png");
+            ?? throw new ToolError("BAD_ARGS", "The required path argument is missing.", "Pass an absolute .png output path in path, for example C:/tmp/window.png.");
         var pid = a["pid"]?.GetValue<int>();
         var title = a["title_contains"]?.GetValue<string>();
         var all = new List<WinInfo>();
@@ -695,11 +793,14 @@ public partial class Engine : IDisposable
                      .Where(w => w.Area > 0)
                      .OrderByDescending(w => w.Visible).ThenByDescending(w => w.Area)
                      .Select(w => (WinInfo?)w).FirstOrDefault()
-            ?? throw new ToolError("WINDOW_NOT_FOUND", "no window matched", "call app_window with action:\"list\"");
+            ?? throw new ToolError("WINDOW_NOT_FOUND", "No Win32 top-level window with non-zero area matched the supplied filters.",
+                "Call app_window with action=\"list\" to verify pid and title_contains (app_window lists Win32 EnumWindows including hidden windows, total count, up to 20 items; app_shot additionally requires width*height > 0).");
 
+        if (NativeWin.IsIconic(hit.H))
+            throw new ToolError("WINDOW_MINIMIZED", "The selected window is minimized.", "The window is minimized; restore it first (SW_RESTORE) and retry.");
         NativeWin.GetWindowRect(hit.H, out var rc);
         int w2 = rc.R - rc.L, h2 = rc.B - rc.T;
-        if (w2 <= 0 || h2 <= 0) throw new ToolError("WINDOW_TOO_SMALL", $"window rect is {w2}x{h2}", "restore the window first");
+        if (w2 <= 0 || h2 <= 0) throw new ToolError("WINDOW_TOO_SMALL", $"The selected window has a {w2}x{h2} rectangle.", "Restore the window to a non-minimized size, then call app_shot again.");
         string used = "printwindow";
         using var bmp = new Bitmap(w2, h2);
         using (var g = Graphics.FromImage(bmp))
@@ -757,125 +858,747 @@ public partial class Engine : IDisposable
 
     // ---------- snapshot ----------
 
-    string Snapshot(JsonObject a)
+    internal static string? TryReadRuntimeId(AutomationElement el, out string status)
+    {
+        if (Environment.GetEnvironmentVariable("ORCA_UIA_TEST_INJECT_RUNTIME_ID_MISSING_NAME") is string missingName
+            && !string.IsNullOrEmpty(missingName))
+        {
+            try
+            {
+                var nm = el.Properties.Name.ValueOrDefault;
+                if (string.Equals(nm, missingName, StringComparison.Ordinal))
+                {
+                    status = "missing";
+                    return null;
+                }
+            }
+            catch { }
+        }
+        try
+        {
+            var key = el.FrameworkAutomationElement.RuntimeId.ValueOrDefault;
+            if (key is { Length: > 0 })
+            {
+                status = "ok";
+                return string.Join(".", key);
+            }
+            status = "missing";
+            return null;
+        }
+        catch (Exception)
+        {
+            status = "unreadable";
+            return null;
+        }
+    }
+
+    JsonObject CurrentWindowJson(WatchedWindow? windowOverride = null)
+    {
+        if (windowOverride != null)
+        {
+            return new JsonObject
+            {
+                ["hwnd"] = "0x" + new IntPtr(windowOverride.hwnd).ToString("X"),
+                ["hwnd_dec"] = windowOverride.hwnd,
+                ["pid"] = windowOverride.pid,
+                ["title"] = windowOverride.title
+            };
+        }
+        long hwnd = 0;
+        int pid = 0;
+        string? title = null;
+        if (win != null)
+        {
+            try { hwnd = win.Properties.NativeWindowHandle.ValueOrDefault; } catch { }
+            try { pid = win.Properties.ProcessId.ValueOrDefault; } catch { }
+            try { title = win.Properties.Name.ValueOrDefault; } catch { }
+        }
+        return new JsonObject
+        {
+            ["hwnd"] = "0x" + new IntPtr(hwnd).ToString("X"),
+            ["hwnd_dec"] = hwnd,
+            ["pid"] = pid,
+            ["title"] = title
+        };
+    }
+
+    JsonObject BuildCaptureEnvelope(string tool, JsonObject effectiveParams, JsonObject counts, JsonObject scope, WatchedWindow? windowOverride = null)
+    {
+        var seq = Interlocked.Increment(ref captureSeq);
+        var captureId = $"cap_{seq}_{Guid.NewGuid().ToString("N")[..12]}";
+        var capturedAt = DateTimeOffset.Now.ToString("o");
+        long gen;
+        lock (snapshotCtxGate) gen = snapshotGeneration;
+        return new JsonObject
+        {
+            ["capture_id"] = captureId,
+            ["captured_at"] = capturedAt,
+            ["tool"] = tool,
+            ["collector"] = new JsonObject
+            {
+                ["instance_id"] = collectorInstanceId,
+                ["name"] = "orca-uia",
+                ["version"] = BuildInfo.Version,
+                ["build"] = BuildInfo.BuildLabel,
+                ["build_fingerprint"] = new JsonObject
+                {
+                    ["configuration"] = BuildInfo.Configuration,
+                    ["git_head"] = BuildInfo.GitHead,
+                    ["git_dirty"] = BuildInfo.GitDirtyBool,
+                    ["source_sha256"] = BuildInfo.SourceSha256,
+                    ["source_files"] = BuildInfo.FileHashesJson.DeepClone()
+                }
+            },
+            ["protocol_version"] = NegotiatedProtocolVersion,
+            ["window"] = CurrentWindowJson(windowOverride),
+            ["snapshot_generation"] = gen,
+            ["snapshot_token"] = $"g{gen}:{collectorInstanceId}",
+            ["effective_params"] = effectiveParams,
+            ["counts"] = counts,
+            ["scope"] = scope
+        };
+    }
+
+    string Snapshot(JsonObject a) => SnapshotWithMeta(a).Text;
+
+    ToolOutput SnapshotWithMeta(JsonObject a)
     {
         bool interactiveOnly = a["interactive_only"]?.GetValue<bool>() ?? true;
         int maxNodes = a["max_nodes"]?.GetValue<int>() ?? 600;
-        recipes.Clear(); idCounter = 0;
+        bool breadthFirst = a["breadth_first"]?.GetValue<bool>() ?? false;
+        bool skipZeroRect = a["skip_zero_rect"]?.GetValue<bool>() ?? false;
+        bool includeAncestry = ParseOptionalBoolArg(a, "include_ancestry", false);
+        string format = (a["format"]?.GetValue<string>() ?? "text").Trim().ToLowerInvariant();
+        bool includeMeta = a["include_meta"]?.GetValue<bool>() ?? false;
+
+        int ancestryMaxDepth = DefaultAncestryMaxDepth;
+        int ancestryMaxBytes = DefaultAncestryMaxBytes;
+        if (includeAncestry)
+        {
+            ancestryMaxDepth = ResolveAncestryBudgetParam(a, "ancestry_max_depth", "ORCA_UIA_ANCESTRY_MAX_DEPTH",
+                DefaultAncestryMaxDepth, MinAncestryMaxDepth, MaxAncestryMaxDepth);
+            ancestryMaxBytes = ResolveAncestryBudgetParam(a, "ancestry_max_bytes", "ORCA_UIA_ANCESTRY_MAX_BYTES",
+                DefaultAncestryMaxBytes, MinAncestryMaxBytes, MaxAncestryMaxBytes);
+        }
+
+        var rootWin = Win();
+        long gen = AdvanceGeneration(clearRecipes: true, clearLastSnapshot: false);
+        long hw = 0;
+        try { hw = rootWin.Properties.NativeWindowHandle.ValueOrDefault; } catch { }
+
         var sb = new StringBuilder();
+        var nodesJson = new JsonArray();
         int emitted = 0;
+        bool truncated = false;
+        int unreadable = 0;
+        int maxDepth = -1;
         var sw = Stopwatch.StartNew();
-        Walk(Win(), 0, null, interactiveOnly, maxNodes, sb, ref emitted);
+
+        AncestryCollector? ancestryCollector = null;
+        if (includeAncestry)
+        {
+            var rootRec = CaptureWindowRootAncestryRecord(rootWin, hw);
+            ancestryCollector = new AncestryCollector(rootRec, ancestryMaxDepth, ancestryMaxBytes, interactiveOnly);
+        }
+
+        if (breadthFirst)
+            WalkBfs(rootWin, interactiveOnly, maxNodes, skipZeroRect, gen, hw, sb, nodesJson, ancestryCollector, ref emitted, ref truncated, ref unreadable, ref maxDepth);
+        else
+            Walk(rootWin, 0, null, ancestryCollector?.Root, interactiveOnly, maxNodes, skipZeroRect, gen, hw, sb, nodesJson, ancestryCollector, ref emitted, ref truncated, ref unreadable, ref maxDepth);
         MarkSnapshot();
-        sb.Insert(0, $"# nodes={emitted} elapsed_ms={sw.ElapsedMilliseconds} (ids valid until next snapshot)\n");
-        return sb.ToString();
+        long elapsedMs = sw.ElapsedMilliseconds;
+        sb.Insert(0, $"# nodes={emitted} elapsed_ms={elapsedMs} truncated={(truncated ? "true" : "false")} unreadable={unreadable} max_depth={maxDepth} (ids valid until next snapshot)\n");
+        var text = sb.ToString();
+
+        var effectiveParams = new JsonObject
+        {
+            ["interactive_only"] = interactiveOnly,
+            ["max_nodes"] = maxNodes,
+            ["breadth_first"] = breadthFirst,
+            ["skip_zero_rect"] = skipZeroRect,
+            ["include_ancestry"] = includeAncestry,
+            ["format"] = format,
+            ["include_meta"] = includeMeta
+        };
+        if (includeAncestry)
+        {
+            effectiveParams["ancestry_max_depth"] = ancestryMaxDepth;
+            effectiveParams["ancestry_max_bytes"] = ancestryMaxBytes;
+        }
+        var counts = new JsonObject
+        {
+            ["nodes"] = emitted,
+            ["emitted"] = emitted,
+            ["unreadable"] = unreadable,
+            ["max_depth"] = maxDepth,
+            ["truncated"] = truncated,
+            ["elapsed_ms"] = elapsedMs
+        };
+        var scope = new JsonObject
+        {
+            ["mode"] = "full_snapshot",
+            ["complete_window_coverage"] = !truncated && unreadable == 0,
+            ["traversal"] = breadthFirst ? "breadth_first" : "depth_first",
+            ["filter"] = interactiveOnly ? "interactive_only" : "interactive_and_named_or_document",
+            ["interactive_only"] = interactiveOnly,
+            ["exclude_offscreen"] = true,
+            ["skip_zero_rect"] = skipZeroRect,
+            ["max_nodes"] = maxNodes,
+            ["truncated"] = truncated,
+            ["truncation_reason"] = truncated ? "max_nodes_reached" : null,
+            ["partial"] = unreadable > 0,
+            ["unreadable_count"] = unreadable,
+            ["can_prove_absence"] = !truncated && unreadable == 0 && !interactiveOnly && !skipZeroRect,
+            ["ancestry_included"] = includeAncestry
+        };
+        var capture = BuildCaptureEnvelope("app_snapshot", effectiveParams, counts, scope);
+
+        JsonObject? ancestryPayload = null;
+        if (includeAncestry && ancestryCollector != null)
+        {
+            string captureId = capture["capture_id"]!.GetValue<string>();
+            string traversalName = breadthFirst ? "breadth_first" : "depth_first";
+            var (ancObj, ancCounts, depthExceeded, bytesExceeded) = FinalizeAncestryPayload(
+                ancestryCollector, captureId, gen, collectorInstanceId, traversalName);
+            ancestryPayload = ancObj;
+            foreach (var kv in ancCounts)
+                counts[kv.Key] = kv.Value?.DeepClone();
+            scope["ancestry_schema_version"] = AncestrySchemaVersion;
+            scope["ancestry_depth_budget_exceeded"] = depthExceeded;
+            scope["ancestry_byte_budget_exceeded"] = bytesExceeded;
+            counts["elapsed_ms"] = sw.ElapsedMilliseconds;
+        }
+
+        var structured = new JsonObject
+        {
+            ["capture"] = capture,
+            ["snapshot_generation"] = gen,
+            ["snapshot_token"] = $"g{gen}:{collectorInstanceId}",
+            ["text"] = text,
+            ["nodes"] = nodesJson
+        };
+        if (ancestryPayload != null)
+        {
+            structured["ancestry"] = ancestryPayload;
+            counts["response_json_bytes"] = 0;
+            int respBytes = Encoding.UTF8.GetByteCount(structured.ToJsonString());
+            counts["response_json_bytes"] = respBytes;
+            respBytes = Encoding.UTF8.GetByteCount(structured.ToJsonString());
+            counts["response_json_bytes"] = respBytes;
+        }
+
+        if (format == "json")
+            return new ToolOutput(structured.ToJsonString(), structured.DeepClone());
+        if (includeMeta)
+            text = text + "# capture " + capture.ToJsonString() + "\n";
+        return new ToolOutput(text, structured);
     }
 
-    void Walk(AutomationElement el, int depth, string? anchor, bool interactiveOnly, int max, StringBuilder sb, ref int emitted)
+    (List<Row> Rows, bool SawOverflow) CollectChildren(AutomationElement el, int depth, string? anchor, bool interactiveOnly, bool skipZeroRect, int max, int emitted, ref int unreadable)
     {
-        if (emitted >= max) return;
         // Property reads must happen while the cache request is active: with
         // AutomationElementMode.Full and an active cache, FlaUI serves them from the
         // cached payload; outside the scope each read is a cross-process COM call.
         var rows = new List<Row>();
-        using (NewCache(TreeScope.Element | TreeScope.Children).Activate())
+        int queuedShow = 0;
+        bool sawOverflow = false;
+        // TreeScope.Element only, deliberately NOT Element | Children (changed 2026-11-27).
+        // Measured on a Chromium window (SunBrowser, pid 2768): Element | Children made UIA
+        // pre-cache one extra generation of grandchildren per layer, and that cache-filling
+        // path threw 0x80040201 at depth=5, losing that whole subtree. With Element the same
+        // tree walked 91 nodes / 0 throws / ~135ms vs 89 nodes / 1 throw / ~155ms. Nothing
+        // below reads a grandchild from the cache (CollectRows only touches the child's own
+        // properties), so the extra generation was pure cost. Verified 3 runs, same result.
+        using (NewCache(TreeScope.Element).Activate())
         {
-            foreach (var k in el.FindAllChildren())
+            AutomationElement[] children;
+            try { children = el.FindAllChildren(); }
+            catch (Exception) { unreadable++; return (rows, false); }
+
+            foreach (var k in children)
             {
-                if (emitted + rows.Count >= max) break;
-                var type = k.Properties.ControlType.ValueOrDefault;
-                var name = k.Properties.Name.ValueOrDefault;
-                var autoId = k.Properties.AutomationId.ValueOrDefault;
-                bool offscreen = k.Properties.IsOffscreen.ValueOrDefault;
-                bool enabled = k.Properties.IsEnabled.ValueOrDefault;
+                ControlType type = ControlType.Unknown;
+                bool typeFailed = false;
+                try { type = k.Properties.ControlType.ValueOrDefault; }
+                catch (Exception) { typeFailed = true; }
+
+                string? name = null;
+                bool nameFailed = false;
+                try { name = k.Properties.Name.ValueOrDefault; }
+                catch (Exception) { nameFailed = true; }
+
+                string? autoId = null;
+                bool autoIdFailed = false;
+                try { autoId = k.Properties.AutomationId.ValueOrDefault; }
+                catch (Exception) { autoIdFailed = true; }
+
+                bool offscreen = false;
+                bool offscreenFailed = false;
+                try { offscreen = k.Properties.IsOffscreen.ValueOrDefault; }
+                catch (Exception) { offscreenFailed = true; }
+
+                bool enabled = true;
+                bool enabledFailed = false;
+                try { enabled = k.Properties.IsEnabled.ValueOrDefault; }
+                catch (Exception) { enabledFailed = true; }
+
                 bool named = !string.IsNullOrWhiteSpace(name);
-                bool show = Interactive.Contains(type) || (!interactiveOnly && (named || type == ControlType.Document));
+                bool show = typeFailed
+                    || Interactive.Contains(type)
+                    || (!interactiveOnly && (named || nameFailed || type == ControlType.Document));
+                bool willShow = show && !offscreen;
+                bool zeroRectSkipped = false;
                 Rectangle rect = default;
-                if (show && !offscreen) rect = k.BoundingRectangle;
+                bool rectFailed = false;
+                if (willShow)
+                {
+                    if (Environment.GetEnvironmentVariable("ORCA_UIA_TEST_INJECT_RECT_FAIL_NAME") is string failRectName
+                        && !string.IsNullOrEmpty(failRectName)
+                        && string.Equals(name, failRectName, StringComparison.Ordinal))
+                    {
+                        rectFailed = true;
+                    }
+                    else
+                    {
+                        try { rect = k.BoundingRectangle; }
+                        catch (Exception) { rectFailed = true; }
+                    }
+                    if (skipZeroRect && !rectFailed && rect.Width == 0 && rect.Height == 0)
+                    {
+                        willShow = false;
+                        zeroRectSkipped = true;
+                    }
+                }
+                // Look ahead 1 emittable node: only when a (max + 1)-th matching node exists is it truncated.
+                if (willShow && emitted + queuedShow >= max)
+                {
+                    sawOverflow = true;
+                    break;
+                }
+                if (willShow) queuedShow++;
                 rows.Add(new Row
                 {
                     Kid = k,
                     Anchor = named ? name : anchor,
-                    Show = show && !offscreen,
+                    Show = willShow,
+                    ShowBase = show,
+                    ZeroRectSkipped = zeroRectSkipped,
                     Type = type,
+                    TypeFailed = typeFailed,
                     Name = name,
+                    NameFailed = nameFailed,
+                    NameOrNull = named ? name : null,
                     AutoId = autoId,
+                    AutoIdFailed = autoIdFailed,
+                    Offscreen = offscreen,
+                    OffscreenFailed = offscreenFailed,
                     Enabled = enabled,
                     Rect = rect,
+                    RectFailed = rectFailed,
                     Depth = depth,
-                    NameOrNull = named ? name : null
+                    Unreadable = typeFailed || nameFailed || autoIdFailed || offscreenFailed || enabledFailed || rectFailed
                 });
             }
         }
+        return (rows, sawOverflow);
+    }
 
+    JsonObject EmitRow(Row row, string? parentAnchor, long generation, long windowHwnd, StringBuilder sb, JsonArray nodesJson, out string emittedId, ref int emitted, ref int unreadable, ref int maxDepth)
+    {
+        var id = "e" + (++idCounter);
+        emittedId = id;
+        var runtimeId = TryReadRuntimeId(row.Kid, out var ridStatus);
+        recipes[id] = new Recipe
+        {
+            Type = row.Type,
+            AutoId = string.IsNullOrEmpty(row.AutoId) ? null : row.AutoId,
+            Name = row.NameOrNull,
+            Anchor = parentAnchor,
+            RuntimeId = runtimeId,
+            Generation = generation,
+            WindowHwnd = windowHwnd,
+            CollectorInstanceId = collectorInstanceId
+        };
+        string stateStr = "";
+        List<string>? stateTags = null;
+        bool stateFailed = false;
+        if (!row.TypeFailed && Stateful.Contains(row.Type))
+        {
+            try
+            {
+                stateTags = StateOf(row.Kid);
+                stateStr = string.Concat(stateTags.Select(t => " [" + t + "]"));
+            }
+            catch (Exception) { stateFailed = true; }
+        }
+        bool nodeUnreadable = row.Unreadable || stateFailed;
+        if (nodeUnreadable) unreadable++;
+        string typeLabel = row.TypeFailed ? "?" : row.Type.ToString();
+        string nameLabel = row.NameFailed ? "\"?\"" : $"\"{Trunc(row.Name)}\"";
+        sb.Append(new string(' ', Math.Min(row.Depth, 12)))
+          .Append($"{id} {typeLabel} {nameLabel}")
+          .Append(string.IsNullOrEmpty(row.AutoId) ? "" : $" [aid={Trunc(row.AutoId)}]")
+          .Append(row.Enabled ? "" : " (disabled)")
+          .Append(stateStr)
+          .Append(nodeUnreadable ? " [unreadable]" : "")
+          .Append($" ({row.Rect.X},{row.Rect.Y},{row.Rect.Width},{row.Rect.Height})\n");
+
+        var nodeObj = new JsonObject
+        {
+            ["id"] = id,
+            ["qualified_id"] = $"{id}@g{generation}:{collectorInstanceId}",
+            ["type"] = row.TypeFailed ? null : row.Type.ToString(),
+            ["name"] = row.NameFailed ? null : row.Name,
+            ["automation_id"] = string.IsNullOrEmpty(row.AutoId) ? null : row.AutoId,
+            ["runtime_id"] = runtimeId,
+            ["runtime_id_status"] = ridStatus,
+            ["enabled"] = row.Enabled,
+            ["unreadable"] = nodeUnreadable,
+            ["depth"] = row.Depth,
+            ["rect"] = row.RectFailed ? null : new JsonArray(row.Rect.X, row.Rect.Y, row.Rect.Width, row.Rect.Height)
+        };
+        if (stateTags != null && stateTags.Count > 0)
+            nodeObj["state"] = new JsonArray(stateTags.Select(t => (JsonNode)t).ToArray());
+        nodesJson.Add(nodeObj);
+
+        emitted++;
+        if (row.Depth > maxDepth) maxDepth = row.Depth;
+        return nodeObj;
+    }
+
+    void Walk(AutomationElement el, int depth, string? anchor, AncestryRecord? parentAncestry, bool interactiveOnly, int max, bool skipZeroRect, long generation, long windowHwnd, StringBuilder sb, JsonArray nodesJson, AncestryCollector? ancestryCollector, ref int emitted, ref bool truncated, ref int unreadable, ref int maxDepth)
+    {
+        if (truncated) return;
+        var (rows, sawOverflow) = CollectChildren(el, depth, anchor, interactiveOnly, skipZeroRect, max, emitted, ref unreadable);
         foreach (var row in rows)
         {
-            if (emitted >= max) return;
+            if (truncated) return;
+            AncestryRecord? childAncestry = ancestryCollector?.RecordChild(parentAncestry, row);
             if (row.Show)
             {
-                var id = "e" + (++idCounter);
-                recipes[id] = new Recipe
-                {
-                    Type = row.Type,
-                    AutoId = string.IsNullOrEmpty(row.AutoId) ? null : row.AutoId,
-                    Name = row.NameOrNull,
-                    Anchor = anchor
-                };
-                sb.Append(new string(' ', Math.Min(row.Depth, 12)))
-                  .Append($"{id} {row.Type} \"{Trunc(row.Name)}\"")
-                  .Append(string.IsNullOrEmpty(row.AutoId) ? "" : $" [aid={Trunc(row.AutoId)}]")
-                  .Append(row.Enabled ? "" : " (disabled)")
-                  .Append(Stateful.Contains(row.Type) ? string.Concat(StateOf(row.Kid).Select(t => " [" + t + "]")) : "")
-                  .Append($" ({row.Rect.X},{row.Rect.Y},{row.Rect.Width},{row.Rect.Height})\n");
-                emitted++;
+                if (emitted >= max) { truncated = true; return; }
+                var nodeObj = EmitRow(row, anchor, generation, windowHwnd, sb, nodesJson, out var emittedId, ref emitted, ref unreadable, ref maxDepth);
+                if (ancestryCollector != null && childAncestry != null)
+                    ancestryCollector.RecordEmitted(nodeObj, childAncestry, emittedId);
             }
-            Walk(row.Kid, depth + 1, row.Anchor, interactiveOnly, max, sb, ref emitted);
+            Walk(row.Kid, depth + 1, row.Anchor, childAncestry, interactiveOnly, max, skipZeroRect, generation, windowHwnd, sb, nodesJson, ancestryCollector, ref emitted, ref truncated, ref unreadable, ref maxDepth);
+        }
+        if (sawOverflow) truncated = true;
+    }
+
+    void WalkBfs(AutomationElement root, bool interactiveOnly, int max, bool skipZeroRect, long generation, long windowHwnd, StringBuilder sb, JsonArray nodesJson, AncestryCollector? ancestryCollector, ref int emitted, ref bool truncated, ref int unreadable, ref int maxDepth)
+    {
+        var queue = new Queue<(AutomationElement El, int Depth, string? Anchor, AncestryRecord? ParentAncestry)>();
+        queue.Enqueue((root, 0, null, ancestryCollector?.Root));
+        while (queue.Count > 0 && !truncated)
+        {
+            var (el, depth, anchor, parentAncestry) = queue.Dequeue();
+            var (rows, sawOverflow) = CollectChildren(el, depth, anchor, interactiveOnly, skipZeroRect, max, emitted, ref unreadable);
+            foreach (var row in rows)
+            {
+                AncestryRecord? childAncestry = ancestryCollector?.RecordChild(parentAncestry, row);
+                if (row.Show)
+                {
+                    if (emitted >= max) { truncated = true; break; }
+                    var nodeObj = EmitRow(row, anchor, generation, windowHwnd, sb, nodesJson, out var emittedId, ref emitted, ref unreadable, ref maxDepth);
+                    if (ancestryCollector != null && childAncestry != null)
+                        ancestryCollector.RecordEmitted(nodeObj, childAncestry, emittedId);
+                }
+                if (!sawOverflow) queue.Enqueue((row.Kid, depth + 1, row.Anchor, childAncestry));
+            }
+            if (sawOverflow) truncated = true;
         }
     }
 
-    readonly struct Row
+    internal readonly struct Row
     {
         public AutomationElement Kid { get; init; }
         public string? Anchor { get; init; }
         public bool Show { get; init; }
+        public bool ShowBase { get; init; }
+        public bool ZeroRectSkipped { get; init; }
         public ControlType Type { get; init; }
+        public bool TypeFailed { get; init; }
         public string? Name { get; init; }
+        public bool NameFailed { get; init; }
         public string? NameOrNull { get; init; }
         public string? AutoId { get; init; }
+        public bool AutoIdFailed { get; init; }
+        public bool Offscreen { get; init; }
+        public bool OffscreenFailed { get; init; }
         public bool Enabled { get; init; }
         public Rectangle Rect { get; init; }
+        public bool RectFailed { get; init; }
         public int Depth { get; init; }
+        public bool Unreadable { get; init; }
     }
 
     // ---------- resolve (strict) ----------
 
-    AutomationElement Resolve(string id)
+    sealed class ResolveMeta
     {
-        if (!recipes.TryGetValue(id, out var r))
-            throw new ToolError("UNKNOWN_ID", $"id {id} not in current snapshot", "call app_snapshot again");
+        public string? EphemeralId { get; init; }
+        public string? QualifiedId { get; init; }
+        public string? IdQualification { get; init; }
+        public string MatchBasis { get; init; } = "";
+        public int CandidateCount { get; init; }
+        public int? IndexUsed { get; init; }
+        public string? IndexBasis { get; init; }
+        public bool AutoIdFallback { get; init; }
+        public string? ExpectedAutoId { get; init; }
+        public JsonArray? AncestorPath { get; init; }
+        public string? AncestorPathCompleteness { get; init; }
+        public JsonObject? PathEvidence { get; init; }
+    }
+
+    static JsonObject BuildResolveFailure(string error, string message, string? hint, int? candidateCount, string? matchBasis, JsonObject? extra = null)
+    {
+        var rf = new JsonObject
+        {
+            ["error"] = error,
+            ["message"] = message,
+            ["hint"] = hint,
+            ["candidate_count"] = candidateCount,
+            ["match_basis"] = matchBasis
+        };
+        if (extra != null)
+        {
+            foreach (var kv in extra)
+            {
+                if (!rf.ContainsKey(kv.Key))
+                    rf[kv.Key] = kv.Value?.DeepClone();
+            }
+        }
+        return rf;
+    }
+
+    ToolError ResolutionError(string code, string message, string? hint, int? candidateCount, string? matchBasis, JsonObject? extraFailure = null)
+    {
+        var rf = BuildResolveFailure(code, message, hint, candidateCount, matchBasis, extraFailure);
+        var details = new JsonObject
+        {
+            ["resolved"] = null,
+            ["resolve_failure"] = rf,
+            ["candidate_count"] = candidateCount,
+            ["outcomes"] = new JsonObject
+            {
+                ["action_succeeded"] = false,
+                ["event_alignment"] = new JsonObject
+                {
+                    ["status"] = "not_attempted",
+                    ["reason"] = "target_resolution_failed"
+                },
+                ["value_readback"] = new JsonObject
+                {
+                    ["applicable"] = false,
+                    ["verified"] = false,
+                    ["trusted"] = false,
+                    ["source"] = "none"
+                }
+            }
+        };
+        return new ToolError(code, message, hint, details);
+    }
+
+    static bool HasAnyKey(JsonObject? o, params string[] keys)
+    {
+        if (o == null) return false;
+        foreach (var k in keys) if (o.ContainsKey(k)) return true;
+        return false;
+    }
+
+    static bool TryReadLongArg(JsonObject? o, string[] keys, out bool present, out long? value)
+    {
+        present = false;
+        value = null;
+        if (o == null) return true;
+        foreach (var k in keys)
+        {
+            if (!o.ContainsKey(k)) continue;
+            present = true;
+            var node = o[k];
+            if (node == null) return false;
+            try { value = node.GetValue<long>(); return true; }
+            catch
+            {
+                try
+                {
+                    var s = node.GetValue<string>();
+                    if (long.TryParse(s, out var parsed)) { value = parsed; return true; }
+                }
+                catch { }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool TryReadStringArg(JsonObject? o, string[] keys, out bool present, out string? value)
+    {
+        present = false;
+        value = null;
+        if (o == null) return true;
+        foreach (var k in keys)
+        {
+            if (!o.ContainsKey(k)) continue;
+            present = true;
+            var node = o[k];
+            if (node == null) return false;
+            try { value = node.GetValue<string>(); return !string.IsNullOrWhiteSpace(value); }
+            catch { return false; }
+        }
+        return true;
+    }
+
+    (string BaseId, string QualifiedId, string Qualification) ValidateAndParseId(JsonObject a, JsonObject sel, string rawId)
+    {
+        long currentGen;
+        long currentHw;
+        lock (snapshotCtxGate)
+        {
+            currentGen = snapshotGeneration;
+            currentHw = currentWinHwnd;
+        }
+
+        string trimmed = rawId.Trim();
+        string baseId = trimmed;
+        long? tokenGen = null;
+        string? tokenInst = null;
+        bool hasAt = trimmed.Contains('@');
+        if (hasAt)
+        {
+            int at = trimmed.IndexOf('@');
+            baseId = trimmed[..at];
+            var suffix = trimmed[(at + 1)..];
+            if (string.IsNullOrWhiteSpace(baseId) || !suffix.StartsWith("g", StringComparison.Ordinal))
+                throw ResolutionError("STALE_ID", $"Element ID '{rawId}' has an invalid generation qualifier.", "Call app_snapshot to obtain current-generation element IDs.", null, "id_generation_validation");
+            var rest = suffix[1..];
+            int colon = rest.IndexOf(':');
+            string genPart = colon >= 0 ? rest[..colon] : rest;
+            tokenInst = colon >= 0 ? rest[(colon + 1)..] : null;
+            if (!long.TryParse(genPart, out var parsedGen) || parsedGen <= 0)
+                throw ResolutionError("STALE_ID", $"Element ID '{rawId}' has an invalid snapshot generation.", "Call app_snapshot to obtain current-generation element IDs.", null, "id_generation_validation");
+            if (colon >= 0 && string.IsNullOrWhiteSpace(tokenInst))
+                throw ResolutionError("STALE_ID", $"Element ID '{rawId}' has an empty collector instance qualifier.", "Call app_snapshot to obtain current-generation element IDs.", null, "id_generation_validation");
+            tokenGen = parsedGen;
+        }
+
+        string[] genKeys = ["generation", "snapshot_generation", "snapshot"];
+        string[] instKeys = ["collector_instance_id", "instance_id"];
+        bool genOk = TryReadLongArg(sel, genKeys, out bool genPresent, out long? argGen);
+        if (!genPresent) genOk = TryReadLongArg(a, genKeys, out genPresent, out argGen);
+        bool instOk = TryReadStringArg(sel, instKeys, out bool instPresent, out string? argInst);
+        if (!instPresent) instOk = TryReadStringArg(a, instKeys, out instPresent, out argInst);
+
+        if (genPresent && (!genOk || argGen is null or <= 0))
+            throw ResolutionError("STALE_ID", $"Missing or invalid snapshot generation for ID '{rawId}'.", "Call app_snapshot to obtain current-generation element IDs.", null, "id_generation_validation");
+        if (instPresent && (!instOk || string.IsNullOrWhiteSpace(argInst)))
+            throw ResolutionError("STALE_ID", $"Missing or invalid collector_instance_id for ID '{rawId}'.", "Call app_snapshot to obtain current-generation element IDs.", null, "id_generation_validation");
+
+        if (tokenInst != null && tokenInst != collectorInstanceId)
+            throw ResolutionError("STALE_ID", $"Element ID '{rawId}' belongs to a different collector instance (current instance {collectorInstanceId}).", "Call app_snapshot to obtain element IDs from the active collector instance.", null, "id_generation_validation");
+        if (argInst != null && argInst != collectorInstanceId)
+            throw ResolutionError("STALE_ID", $"collector_instance_id '{argInst}' does not match active collector instance {collectorInstanceId}.", "Call app_snapshot to obtain element IDs from the active collector instance.", null, "id_generation_validation");
+
+        if (tokenGen.HasValue && argGen.HasValue && tokenGen.Value != argGen.Value)
+            throw ResolutionError("STALE_ID", $"Conflicting snapshot generations in ID '{rawId}' ({tokenGen.Value}) and parameter ({argGen.Value}).", "Call app_snapshot to obtain current-generation element IDs.", null, "id_generation_validation");
+
+        long? suppliedGen = tokenGen ?? argGen;
+        if (suppliedGen.HasValue)
+        {
+            if (currentGen <= 0 || suppliedGen.Value != currentGen)
+                throw ResolutionError("STALE_ID", $"Element ID '{rawId}' belongs to stale snapshot generation {suppliedGen.Value} (current generation is {currentGen}).", "Call app_snapshot to refresh element IDs before acting.", null, "id_generation_validation");
+            return (baseId, $"{baseId}@g{currentGen}:{collectorInstanceId}", "qualified");
+        }
+
+        // Bare eN without generation/instance qualification
+        bool requireGen = (sel["require_generation"]?.GetValue<bool>() ?? false)
+            || (a["require_generation"]?.GetValue<bool>() ?? false)
+            || RejectBareIdByDefault;
+        if (requireGen)
+            throw ResolutionError("STALE_ID", $"Bare element ID '{rawId}' without snapshot generation is rejected.", "Call app_snapshot and pass the qualified_id or generation from the latest snapshot.", null, "id_generation_validation");
+
+        return (baseId, $"{baseId}@g{currentGen}:{collectorInstanceId}", "bare_compat");
+    }
+
+    (AutomationElement El, ResolveMeta Meta) ResolveWithMeta(JsonObject a, JsonObject sel, string rawId)
+    {
+        var (baseId, qualifiedId, qualification) = ValidateAndParseId(a, sel, rawId);
+        if (!recipes.TryGetValue(baseId, out var r))
+            throw ResolutionError("UNKNOWN_ID", $"ID {baseId} is not in the current snapshot.", "Call app_snapshot again and use an ID from its latest output.", 0, "snapshot_id");
+
+        long currentGen;
+        long currentHw;
+        lock (snapshotCtxGate)
+        {
+            currentGen = snapshotGeneration;
+            currentHw = currentWinHwnd;
+        }
+        if (r.Generation != currentGen || r.CollectorInstanceId != collectorInstanceId || (currentHw != 0 && r.WindowHwnd != 0 && r.WindowHwnd != currentHw))
+            throw ResolutionError("STALE_ID", $"ID {baseId} is no longer valid for the active window/generation.", "Call app_snapshot again to obtain fresh element IDs.", null, "id_generation_validation");
 
         var cf = auto.ConditionFactory;
         // Filter inside the cache scope so AutomationId/Name come from the cached payload.
         List<AutomationElement> list;
+        bool autoIdFallback = false;
+        var basisParts = new List<string> { "control_type" };
         using (NewCache(TreeScope.Element).Activate())
         {
             IEnumerable<AutomationElement> q = Win().FindAllDescendants(cf.ByControlType(r.Type));
             if (r.AutoId != null)
             {
                 var byId = q.Where(c => c.Properties.AutomationId.ValueOrDefault == r.AutoId).ToArray();
-                if (byId.Length > 0) q = byId;
+                if (byId.Length > 0)
+                {
+                    q = byId;
+                    basisParts.Add("automation_id");
+                }
+                else
+                {
+                    if (StrictAutoIdByDefault)
+                        throw ResolutionError("NOT_FOUND", $"ID {baseId} ({r.Type} \"{r.Name}\" [aid={r.AutoId}]) AutomationId is no longer present in the live tree.", "Call app_snapshot to re-scan the current tree.", 0, "snapshot_id:automation_id_strict");
+                    autoIdFallback = true;
+                }
             }
-            if (r.Name != null) q = q.Where(c => c.Properties.Name.ValueOrDefault == r.Name);
+            if (r.Name != null)
+            {
+                q = q.Where(c => c.Properties.Name.ValueOrDefault == r.Name);
+                basisParts.Add("name");
+            }
             list = q.ToList();
         }
 
         if (list.Count > 1 && r.Anchor != null)
+        {
             list = list.Where(c => NearestNamedAncestor(c) == r.Anchor).ToList();
+            basisParts.Add("anchor");
+        }
 
-        if (list.Count == 0) throw new ToolError("NOT_FOUND", $"{id} ({r.Type} \"{r.Name}\") no longer resolves", "wait or re-snapshot");
-        if (list.Count > 1) throw new ToolError("AMBIGUOUS_MATCH", $"{id} matches {list.Count} elements", "re-snapshot with non-interactive_only or use a more specific target");
-        return list[0];
+        string matchBasis = autoIdFallback
+            ? $"snapshot_id:fallback_without_automation_id({string.Join("+", basisParts)})"
+            : $"snapshot_id:{string.Join("+", basisParts)}";
+
+        if (list.Count == 0)
+            throw ResolutionError("NOT_FOUND", $"ID {baseId} ({r.Type} \"{r.Name}\") no longer resolves.", "Wait for the UI to settle, then call app_snapshot and choose a current ID or a more specific live selector.", 0, matchBasis);
+        if (list.Count > 1)
+            throw ResolutionError("AMBIGUOUS_MATCH", $"ID {baseId} matches {list.Count} elements.", "Call app_snapshot with interactive_only=false to inspect candidates, then use a more specific target.", list.Count, matchBasis);
+
+        var meta = new ResolveMeta
+        {
+            EphemeralId = baseId,
+            QualifiedId = qualifiedId,
+            IdQualification = qualification,
+            MatchBasis = matchBasis,
+            CandidateCount = list.Count,
+            IndexUsed = null,
+            IndexBasis = null,
+            AutoIdFallback = autoIdFallback,
+            ExpectedAutoId = autoIdFallback ? r.AutoId : null
+        };
+        return (list[0], meta);
     }
+
+    AutomationElement Resolve(string id) => ResolveWithMeta(new JsonObject(), new JsonObject(), id).El;
 
     string? NearestNamedAncestor(AutomationElement e)
     {
@@ -894,15 +1617,129 @@ public partial class Engine : IDisposable
         }
     }
 
+    JsonObject CaptureResolvedInfo(AutomationElement el, ResolveMeta meta)
+    {
+        string? name = null;
+        string nameStatus;
+        try { name = el.Properties.Name.ValueOrDefault; nameStatus = name is null ? "missing" : "ok"; }
+        catch (Exception) { nameStatus = "unreadable"; }
+
+        string? autoId = null;
+        string aidStatus;
+        try { autoId = el.Properties.AutomationId.ValueOrDefault; aidStatus = string.IsNullOrEmpty(autoId) ? "missing" : "ok"; }
+        catch (Exception) { aidStatus = "unreadable"; }
+
+        string? controlType = null;
+        string ctStatus;
+        try { controlType = el.Properties.ControlType.ValueOrDefault.ToString(); ctStatus = "ok"; }
+        catch (Exception) { ctStatus = "unreadable"; }
+
+        string? runtimeId = TryReadRuntimeId(el, out var ridStatus);
+
+        JsonArray? rectJson = null;
+        string rectStatus;
+        if (Environment.GetEnvironmentVariable("ORCA_UIA_TEST_INJECT_RECT_FAIL_NAME") is string failRectName
+            && !string.IsNullOrEmpty(failRectName)
+            && string.Equals(name, failRectName, StringComparison.Ordinal))
+        {
+            rectStatus = "unreadable";
+        }
+        else
+        {
+            try
+            {
+                var rc = el.BoundingRectangle;
+                rectJson = new JsonArray(rc.X, rc.Y, rc.Width, rc.Height);
+                rectStatus = "ok";
+            }
+            catch (Exception) { rectStatus = "unreadable"; }
+        }
+
+        long gen;
+        lock (snapshotCtxGate) gen = snapshotGeneration;
+
+        var o = new JsonObject
+        {
+            ["name"] = name,
+            ["automation_id"] = string.IsNullOrEmpty(autoId) ? null : autoId,
+            ["control_type"] = controlType,
+            ["runtime_id"] = runtimeId,
+            ["rect"] = rectJson,
+            ["window"] = CurrentWindowJson(),
+            ["snapshot_generation"] = gen,
+            ["collector_instance_id"] = collectorInstanceId,
+            ["ephemeral_id"] = meta.EphemeralId,
+            ["qualified_id"] = meta.QualifiedId,
+            ["id_qualification"] = meta.IdQualification,
+            ["match_basis"] = meta.MatchBasis,
+            ["candidate_count"] = meta.CandidateCount,
+            ["index_used"] = meta.IndexUsed,
+            ["index_basis"] = meta.IndexBasis,
+            ["automation_id_fallback"] = meta.AutoIdFallback,
+            ["field_status"] = new JsonObject
+            {
+                ["name"] = nameStatus,
+                ["automation_id"] = aidStatus,
+                ["control_type"] = ctStatus,
+                ["runtime_id"] = ridStatus,
+                ["rect"] = rectStatus
+            }
+        };
+        if (meta.ExpectedAutoId != null)
+            o["expected_automation_id"] = meta.ExpectedAutoId;
+        if (meta.AncestorPath != null)
+            o["ancestor_path"] = meta.AncestorPath.DeepClone();
+        if (meta.AncestorPathCompleteness != null)
+            o["ancestor_path_completeness"] = meta.AncestorPathCompleteness;
+        if (meta.PathEvidence != null)
+            o["path_evidence"] = meta.PathEvidence.DeepClone();
+        return o;
+    }
+
+    static JsonObject BuildOutcomes(string action, bool actionSucceeded, JsonObject? extra, string? failureCode = null)
+    {
+        var readback = extra?["readback"] as JsonObject;
+        bool isValueWrite = action == "set_value" || action == "type";
+        if (readback == null)
+        {
+            readback = new JsonObject
+            {
+                ["applicable"] = isValueWrite,
+                ["verified"] = isValueWrite ? (JsonNode)false : null,
+                ["trusted"] = false,
+                ["source"] = "none",
+                ["value"] = null
+            };
+            if (failureCode != null) readback["reason"] = failureCode;
+        }
+        return new JsonObject
+        {
+            ["action_succeeded"] = actionSucceeded,
+            ["event_alignment"] = new JsonObject
+            {
+                ["status"] = "not_collected_in_act",
+                ["reason"] = "app_act executes without polling UIA event alignment; call app_events.poll for event alignment"
+            },
+            ["value_readback"] = readback.DeepClone()
+        };
+    }
+
     // ---------- act ----------
 
-    string Act(JsonObject a)
+    string Act(JsonObject a) => ActWithMeta(a).Text;
+
+    ToolOutput ActWithMeta(JsonObject a)
     {
-        if (a["steps"] is JsonArray steps && steps.Count > 0) return RunSteps(steps, a);
-        var action = a["action"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "action required");
+        if (ParseOptionalBoolArg(a, "include_ancestry", false))
+            throw new ToolError("BAD_ARGS",
+                "include_ancestry is not supported by app_act or app_act changes.",
+                "Call full app_snapshot with include_ancestry=true to collect window-rooted ancestry evidence.");
+        if (a["steps"] is JsonArray steps && steps.Count > 0) return RunStepsWithMeta(steps, a);
+        var action = a["action"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "The required action argument is missing.", "Pass one of the supported app_act actions: click, invoke, set_value, type, press, or toggle.");
         var text = a["text"]?.GetValue<string>();
         var input = a["input"]?.GetValue<string>() ?? "pattern";
-        var el = ResolveTarget(a);
+        var (el, resolveMeta) = ResolveTargetWithMeta(a);
+        var resolved = CaptureResolvedInfo(el, resolveMeta);
         var before = (a["changes"]?.GetValue<bool>() ?? false) ? SnapshotNames() : null;
         var sw = Stopwatch.StartNew();
 
@@ -911,21 +1748,48 @@ public partial class Engine : IDisposable
         bool giveBack = (a["foreground_policy"]?.GetValue<string>() ?? "forbid") != "allow";
         var fgWas = giveBack ? NativeWin.GetForegroundWindow() : IntPtr.Zero;
         var extra = new JsonObject();
-        var used = RunAction(el, action, text, input, a, a["unit"]?.GetValue<string>(), extra);
+        string used;
+        try
+        {
+            used = RunAction(el, action, text, input, a, a["unit"]?.GetValue<string>(), extra);
+        }
+        catch (ToolError te)
+        {
+            if (giveBack) NativeWin.ForceForeground(fgWas);
+            var errDetails = new JsonObject
+            {
+                ["action"] = action,
+                ["input"] = input,
+                ["resolved"] = resolved.DeepClone(),
+                ["resolve_failure"] = null,
+                ["outcomes"] = BuildOutcomes(action, false, extra, te.Code)
+            };
+            if (extra["readback"] is JsonObject rbErr) errDetails["readback"] = rbErr.DeepClone();
+            throw new ToolError(te.Code, te.Message, te.Hint, errDetails);
+        }
 
         Thread.Sleep(a["settle_ms"]?.GetValue<int>() ?? 150);
         if (giveBack) NativeWin.ForceForeground(fgWas);
         var st = StateOfEl(el);
+        var outcomes = BuildOutcomes(action, true, extra);
         var r = new JsonObject
         {
             ["ok"] = true,
             ["action"] = action,
             ["input"] = input,
             ["used"] = used,
+            ["resolved"] = resolved,
+            ["resolve_failure"] = null,
+            ["outcomes"] = outcomes,
             ["state"] = st,
             ["elapsed_ms"] = sw.ElapsedMilliseconds
         };
-        foreach (var kv in extra) r[kv.Key] = kv.Value?.DeepClone();
+        if (extra["readback"] is JsonObject rbOk) r["readback"] = rbOk.DeepClone();
+        foreach (var kv in extra)
+        {
+            if (kv.Key == "readback") continue;
+            r[kv.Key] = kv.Value?.DeepClone();
+        }
         // Ground truth has already judged the write (and the pattern echoes percent, not the value
         // asked for), so the text-comparison warning would only contradict a verified result.
         if (extra["applied_verified"]?.GetValue<bool>() != true)
@@ -933,8 +1797,34 @@ public partial class Engine : IDisposable
             var warn = TypeWarning(action, text, st);
             if (warn != null) r["warning"] = warn;
         }
-        if (before != null) r["changed"] = Diff(before);
-        return r.ToJsonString();
+        if (before != null)
+        {
+            var (diffJson, diffCounts) = DiffWithCounts(before.Value);
+            r["changed"] = diffJson;
+            var capParams = new JsonObject
+            {
+                ["action"] = action,
+                ["input"] = input,
+                ["changes"] = true,
+                ["settle_ms"] = a["settle_ms"]?.GetValue<int>() ?? 150,
+                ["cap"] = 4000,
+                ["diff_max"] = 12
+            };
+            var capScope = new JsonObject
+            {
+                ["mode"] = "action_changes_diff",
+                ["step_index"] = 1,
+                ["complete_window_coverage"] = false,
+                ["can_prove_absence"] = false,
+                ["ancestry_included"] = false,
+                ["ancestry_supported"] = false,
+                ["absence_prohibited_reason"] = "changes_diff_is_capped_name_type_summary_only",
+                ["cap"] = 4000,
+                ["diff_max"] = 12
+            };
+            r["capture"] = BuildCaptureEnvelope("app_act.changes", capParams, diffCounts, capScope);
+        }
+        return new ToolOutput(r.ToJsonString(), r.DeepClone());
     }
 
     object StateOf(string id)
@@ -960,11 +1850,22 @@ public partial class Engine : IDisposable
     // step 3 needs an id that only exists after step 2 changed the UI. A selector is
     // looked up in the live tree on every use, so a whole sequence can be written up
     // front and still re-resolve against whatever the UI looks like at that moment.
-    AutomationElement ResolveTarget(JsonObject a)
+    AutomationElement ResolveTarget(JsonObject a) => ResolveTargetWithMeta(a).El;
+
+    (AutomationElement El, ResolveMeta Meta) ResolveTargetWithMeta(JsonObject a)
     {
-        var id = a["id"]?.GetValue<string>();
-        if (!string.IsNullOrWhiteSpace(id)) return Resolve(id);
-        var sel = a["target"] as JsonObject ?? a;
+        var targetObj = a["target"] as JsonObject;
+        bool topHasPath = a.ContainsKey("path");
+        bool targetHasPath = targetObj != null && targetObj.ContainsKey("path");
+        if (topHasPath || targetHasPath)
+        {
+            ValidateNoPathMixing(a, targetObj, topHasPath, targetHasPath);
+            var pathNode = topHasPath ? a["path"] : targetObj!["path"];
+            return ResolvePathWithMeta(a, pathNode);
+        }
+        var sel = targetObj ?? a;
+        var id = a["id"]?.GetValue<string>() ?? sel["id"]?.GetValue<string>();
+        if (!string.IsNullOrWhiteSpace(id)) return ResolveWithMeta(a, sel, id);
         var type = sel["type"]?.GetValue<string>();
         var name = sel["name"]?.GetValue<string>();
         var contains = sel["name_contains"]?.GetValue<string>();
@@ -972,9 +1873,9 @@ public partial class Engine : IDisposable
         var anchor = sel["anchor"]?.GetValue<string>();
         int index = sel["index"]?.GetValue<int>() ?? -1;
         if (type == null && name == null && contains == null && aid == null)
-            throw new ToolError("BAD_ARGS", "give id, or target {type | name | name_contains | aid}",
-                "ids are snapshot-scoped; a target is re-looked-up live");
-        return ResolveSelector(type, name, contains, aid, anchor, index);
+            throw ResolutionError("BAD_ARGS", "No element ID, structured path, or live selector was provided.",
+                "Pass id from the latest app_snapshot, path from app_snapshot(include_ancestry=true), or target with type, name, name_contains, or aid.", null, "live_selector");
+        return ResolveSelectorWithMeta(type, name, contains, aid, anchor, index);
     }
 
     readonly struct Hit
@@ -985,15 +1886,20 @@ public partial class Engine : IDisposable
         public ControlType Type { get; init; }
     }
 
-    AutomationElement ResolveSelector(string? type, string? name, string? contains, string? aid, string? anchor, int index)
+    (AutomationElement El, ResolveMeta Meta) ResolveSelectorWithMeta(string? type, string? name, string? contains, string? aid, string? anchor, int index)
     {
         ControlType? ct = null;
         if (!string.IsNullOrWhiteSpace(type))
         {
             if (!Enum.TryParse<ControlType>(type, true, out var t))
-                throw new ToolError("BAD_ARGS", $"unknown ControlType '{type}'", "e.g. Button, Edit, TabItem, TreeItem");
+                throw ResolutionError("BAD_ARGS", $"Unknown ControlType '{type}'.", "Use a valid ControlType such as Button, Edit, TabItem, or TreeItem.", null, "live_selector");
             ct = t;
         }
+        var basisParts = new List<string>();
+        if (ct != null) basisParts.Add("type");
+        if (name != null) basisParts.Add("name");
+        if (contains != null) basisParts.Add("name_contains");
+        if (aid != null) basisParts.Add("aid");
         var hits = new List<Hit>();
         using (NewCache(TreeScope.Element).Activate())
         {
@@ -1011,17 +1917,35 @@ public partial class Engine : IDisposable
             }
         }
         if (hits.Count > 1 && anchor != null)
+        {
             hits = hits.Where(h => NearestNamedAncestor(h.El) == anchor).ToList();
+            basisParts.Add("anchor");
+        }
+        if (index >= 0) basisParts.Add("index");
+        var matchBasis = "live_selector:" + string.Join("+", basisParts);
 
         var desc = Describe(type, name, contains, aid);
         if (hits.Count == 0)
-            throw new ToolError("NOT_FOUND", $"no element matches {desc}", "app_snapshot to see what is there");
+            throw ResolutionError("NOT_FOUND", $"No element matches {desc}.", "Call app_snapshot to inspect the current tree, then update the selector to match a visible element.", 0, matchBasis);
         if (index < 0 && hits.Count > 1)
-            throw new ToolError("AMBIGUOUS_MATCH", $"{hits.Count} elements match {desc}: {Summarize(hits)}",
-                "narrow it with name/aid/anchor, or pass index (0-based)");
+            throw ResolutionError("AMBIGUOUS_MATCH", $"{hits.Count} elements match {desc}: {Summarize(hits)}",
+                "Narrow the target with name, aid, or anchor, or pass index as a zero-based match number.", hits.Count, matchBasis);
         if (index >= hits.Count)
-            throw new ToolError("NOT_FOUND", $"index {index} out of range, only {hits.Count} match {desc}", "index is 0-based");
-        return hits[index >= 0 ? index : 0].El;
+            throw ResolutionError("NOT_FOUND", $"Index {index} is outside the {hits.Count} matches for {desc}.", "Choose a zero-based index from 0 through " + (hits.Count - 1) + ", or narrow the selector.", hits.Count, matchBasis);
+
+        var chosen = hits[index >= 0 ? index : 0].El;
+        var meta = new ResolveMeta
+        {
+            EphemeralId = null,
+            QualifiedId = null,
+            IdQualification = null,
+            MatchBasis = matchBasis,
+            CandidateCount = hits.Count,
+            IndexUsed = index >= 0 ? index : null,
+            IndexBasis = index >= 0 ? "explicit_zero_based_match_order" : null,
+            AutoIdFallback = false
+        };
+        return (chosen, meta);
     }
 
     static string Describe(string? type, string? name, string? contains, string? aid)
@@ -1155,7 +2079,7 @@ public partial class Engine : IDisposable
         if (policy == "forbid")
             throw new ToolError("FOREGROUND_FORBIDDEN", $"{op} would steal foreground from the person using the machine",
                 "use a UIA pattern instead (input:\"pattern\"), or app_cdp, or pass foreground_policy:\"allow\"");
-        throw new ToolError("BAD_ARGS", $"foreground_policy must be allow|allow_on_idle|forbid, got \"{policy}\"");
+        throw new ToolError("BAD_ARGS", $"Unsupported foreground_policy value: \"{policy}\".", "Set foreground_policy to allow, allow_on_idle, or forbid.");
     }
 
     // ---------- one action, no snapshot bookkeeping ----------
@@ -1215,6 +2139,9 @@ public partial class Engine : IDisposable
         bool physical = string.Equals(input, "physical", StringComparison.OrdinalIgnoreCase);
         switch (action)
         {
+            case "invoke":
+                if (el.Patterns.Invoke.IsSupported) { el.Patterns.Invoke.Pattern.Invoke(); return "invoke"; }
+                throw new ToolError("UNSUPPORTED_PATTERN", "The element does not support InvokePattern.", "Use action=\"click\" or check supported patterns with app_snapshot.");
             case "click":
                 // An offscreen control cannot be clicked (its rect is a placeholder); ask the
                 // control to scroll itself into view first. UIA-only, no wheel, no mouse.
@@ -1244,21 +2171,33 @@ public partial class Engine : IDisposable
                 el.Click();
                 return pre + "physical";
             case "set_value":
-                if (text == null) throw new ToolError("BAD_ARGS", "text required");
+                if (text == null) throw new ToolError("BAD_ARGS", "The required text argument is missing.", "Pass the requested value in text.");
                 if (physical)
                 {
                     AssertForegroundAllowed(policy, "app_act.set_value(physical)");
                     el.Focus();
                     Keyboard.Type(text);
                     var physicalValue = el.Patterns.Value.IsSupported ? el.Patterns.Value.Pattern.Value.ValueOrDefault : null;
-                    if (physicalValue != text) throw new ToolError("VALUE_READBACK_MISMATCH", "physical input did not read back the requested value");
+                    if (extra != null)
+                    {
+                        extra["readback"] = new JsonObject
+                        {
+                            ["applicable"] = true,
+                            ["source"] = el.Patterns.Value.IsSupported ? "uia:ValuePattern.Value" : "none",
+                            ["value"] = physicalValue,
+                            ["requested"] = text,
+                            ["verified"] = physicalValue == text,
+                            ["trusted"] = el.Patterns.Value.IsSupported
+                        };
+                    }
+                    if (physicalValue != text) throw new ToolError("VALUE_READBACK_MISMATCH", "Physical input did not read back the requested value.", "Inspect the control with app_snapshot before deciding whether to use another input path; do not blindly repeat the write.");
                     return "physical";
                 }
                 if (el.Patterns.Value.IsSupported && !el.Patterns.Value.Pattern.IsReadOnly.ValueOrDefault)
                 {
                     var unit = (unitRaw ?? "auto").Trim().ToLowerInvariant();
                     if (unit != "auto" && unit != "native" && unit != "percent")
-                        throw new ToolError("BAD_ARGS", $"unit must be auto|native|percent, got \"{unitRaw}\"");
+                        throw new ToolError("BAD_ARGS", $"Unsupported unit value: \"{unitRaw}\".", "Set unit to auto, native, or percent.");
                     var truth = TrackBarTruth(el);
                     if (truth != null && truth.Max <= truth.Min && LooksSliderLike(el))
                         throw new ToolError("NO_GROUND_TRUTH",
@@ -1292,7 +2231,7 @@ public partial class Engine : IDisposable
                             if (requested < truth.Min || requested > truth.Max)
                                 throw new ToolError("VALUE_OUT_OF_RANGE",
                                     $"{requested} is outside this control's {truth.Min}..{truth.Max}; the write would have to be {pct:0.#}%",
-                                    "read the range from a snapshot, or pass unit=percent to write the percentage itself");
+                                "Call app_snapshot to confirm the control range, or pass unit=percent with a value from 0 to 100.");
                             writeText = pct.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture);
                             converted = true;
                         }
@@ -1300,7 +2239,7 @@ public partial class Engine : IDisposable
                         {
                             if (requested < 0d || requested > 100d)
                                 throw new ToolError("VALUE_OUT_OF_RANGE",
-                                    $"unit=percent accepts 0..100, got {requested}");
+                                    $"unit=percent accepts 0..100, got {requested}", "Choose a percentage from 0 to 100, or read the control range with app_snapshot and use unit=native.");
                             targetNative = Math.Round(requested * span / 100d) + truth.Min;
                         }
                     }
@@ -1309,7 +2248,22 @@ public partial class Engine : IDisposable
                     try { pwRead = el.Properties.IsPassword.ValueOrDefault; } catch (Exception) { pwRead = false; }
                     var read = el.Patterns.Value.Pattern.Value.ValueOrDefault;
                     if (!converted && !pwRead && read != writeText)
-                        throw new ToolError("VALUE_READBACK_MISMATCH", $"ValuePattern read back \\\"{Trunc(read)}\\\" after setting the requested value");
+                    {
+                        if (extra != null)
+                        {
+                            extra["readback"] = new JsonObject
+                            {
+                                ["applicable"] = true,
+                                ["source"] = "uia:ValuePattern.Value",
+                                ["value"] = read,
+                                ["expected"] = writeText,
+                                ["verified"] = false,
+                                ["trusted"] = true,
+                                ["reason"] = "readback_mismatch"
+                            };
+                        }
+                        throw new ToolError("VALUE_READBACK_MISMATCH", $"ValuePattern read back \\\"{Trunc(read)}\\\" after setting the requested value", "Inspect the current value with app_snapshot and choose a supported value or input path; do not blindly repeat the write.");
+                    }
                     // A trackbar applies the write a little later than it echoes it: read the position
                     // until it settles on the target or stops moving, otherwise we judge a stale 16.
                     if (truth != null && numeric && !double.IsNaN(targetNative))
@@ -1326,11 +2280,30 @@ public partial class Engine : IDisposable
                         truth.Value = NativeWin.TrackBarQuery(truth.Hwnd, NativeWin.TBM_GETPOS);
                     }
                     if (truth != null && numeric && !double.IsNaN(targetNative) && Math.Abs(truth.Value - targetNative) > nativeTol)
+                    {
+                        if (extra != null)
+                        {
+                            extra["readback"] = new JsonObject
+                            {
+                                ["applicable"] = true,
+                                ["source"] = "win32:TBM_GETPOS",
+                                ["value"] = truth.Value,
+                                ["expected_native"] = targetNative,
+                                ["native_min"] = truth.Min,
+                                ["native_max"] = truth.Max,
+                                ["requested"] = requested,
+                                ["unit"] = effective,
+                                ["verified"] = false,
+                                ["trusted"] = true,
+                                ["reason"] = "readback_mismatch"
+                            };
+                        }
                         throw new ToolError("VALUE_READBACK_MISMATCH",
                             $"trackbar holds {truth.Value} on its {truth.Min}..{truth.Max} scale, but {effective} {requested} means {targetNative} (tolerance {nativeTol:0.##})",
                             effective == "percent"
                                 ? "the control's percentage range may not be 0..100; pass unit=native and the control's own value"
                                 : "the control snapped to another value - check its SmallChange, or pass unit=percent");
+                    }
                     if (extra != null && truth != null && numeric && !double.IsNaN(targetNative))
                     {
                         extra["unit"] = effective;
@@ -1340,21 +2313,88 @@ public partial class Engine : IDisposable
                         extra["native_value"] = truth.Value;
                         extra["native_min"] = truth.Min;
                         extra["native_max"] = truth.Max;
+                        extra["readback"] = new JsonObject
+                        {
+                            ["applicable"] = true,
+                            ["source"] = "win32:TBM_GETPOS",
+                            ["value"] = truth.Value,
+                            ["expected_native"] = targetNative,
+                            ["native_min"] = truth.Min,
+                            ["native_max"] = truth.Max,
+                            ["requested"] = requested,
+                            ["unit"] = effective,
+                            ["verified"] = true,
+                            ["trusted"] = true
+                        };
                     }
                     else if (extra != null && truth != null)
                     {
                         extra["applied_verified"] = false;
                         extra["warning"] = "cannot confirm trackbar ground truth (degenerate range or non-numeric value)";
+                        extra["readback"] = new JsonObject
+                        {
+                            ["applicable"] = true,
+                            ["source"] = "none",
+                            ["value"] = null,
+                            ["verified"] = false,
+                            ["trusted"] = false,
+                            ["reason"] = "degenerate_trackbar_or_non_numeric"
+                        };
+                    }
+                    else if (extra != null)
+                    {
+                        bool sliderLike = LooksSliderLike(el);
+                        if (sliderLike)
+                        {
+                            extra["readback"] = new JsonObject
+                            {
+                                ["applicable"] = true,
+                                ["source"] = "uia:ValuePattern.Value",
+                                ["value"] = pwRead ? null : read,
+                                ["masked"] = pwRead,
+                                ["requested"] = text,
+                                ["verified"] = false,
+                                ["trusted"] = false,
+                                ["reason"] = "slider_value_pattern_echo_untrusted"
+                            };
+                        }
+                        else if (pwRead)
+                        {
+                            extra["readback"] = new JsonObject
+                            {
+                                ["applicable"] = true,
+                                ["source"] = "uia:ValuePattern.Value",
+                                ["value"] = null,
+                                ["masked"] = true,
+                                ["verified"] = false,
+                                ["trusted"] = false,
+                                ["reason"] = "password_field_masked"
+                            };
+                        }
+                        else
+                        {
+                            extra["applied"] = read;
+                            extra["applied_verified"] = read == writeText;
+                            extra["readback"] = new JsonObject
+                            {
+                                ["applicable"] = true,
+                                ["source"] = "uia:ValuePattern.Value",
+                                ["value"] = read,
+                                ["requested"] = writeText,
+                                ["verified"] = read == writeText,
+                                ["trusted"] = true
+                            };
+                        }
                     }
                     return "value";
                 }
                 if (el.Patterns.RangeValue.IsSupported && !el.Patterns.RangeValue.Pattern.IsReadOnly.ValueOrDefault)
                 {
                     var unit = (unitRaw ?? "auto").Trim().ToLowerInvariant();
-                    if (unit != "auto" && unit != "native" && unit != "percent")
-                        throw new ToolError("BAD_ARGS", $"unit must be auto|native|percent, got \"{unitRaw}\"");
+                        if (unit != "auto" && unit != "native" && unit != "percent")
+                        throw new ToolError("BAD_ARGS", $"Unsupported unit value: \"{unitRaw}\".", "Set unit to auto, native, or percent.");
                     if (!TryNum(text, out var requested) || !double.IsFinite(requested))
-                        throw new ToolError("BAD_ARGS", "RangeValuePattern requires a numeric text value");
+                        throw new ToolError("BAD_ARGS", "RangeValuePattern requires a numeric text value.", "Pass a finite numeric value in text for the range control.");
                     var range = el.Patterns.RangeValue.Pattern;
                     var min = range.Minimum.ValueOrDefault;
                     var max = range.Maximum.ValueOrDefault;
@@ -1365,7 +2405,7 @@ public partial class Engine : IDisposable
                     if (effective == "percent")
                     {
                         if (requested < -0.5d || requested > 100.5d)
-                            throw new ToolError("VALUE_OUT_OF_RANGE", $"unit=percent accepts 0..100, got {requested}");
+                            throw new ToolError("VALUE_OUT_OF_RANGE", $"unit=percent accepts 0..100, got {requested}", "Choose a percentage from 0 to 100, or read the control range with app_snapshot and use unit=native.");
                         target = Math.Round(requested * (max - min) / 100d) + min;
                     }
                     else
@@ -1373,14 +2413,34 @@ public partial class Engine : IDisposable
                         target = requested;
                     }
                     if (target < min - tolerance || target > max + tolerance)
-                        throw new ToolError("VALUE_OUT_OF_RANGE", $"{target} is outside this control's {min}..{max}");
+                        throw new ToolError("VALUE_OUT_OF_RANGE", $"{target} is outside this control's {min}..{max}", $"Choose a native value from {min} to {max}, or pass unit=percent with a value from 0 to 100.");
                     range.SetValue(min <= max ? Math.Clamp(target, min, max) : target);
                     var read = range.Value.ValueOrDefault;
                     if (Math.Abs(read - target) > tolerance)
+                    {
+                        if (extra != null)
+                        {
+                            extra["readback"] = new JsonObject
+                            {
+                                ["applicable"] = true,
+                                ["source"] = "uia:RangeValuePattern.Value",
+                                ["value"] = read,
+                                ["expected_native"] = target,
+                                ["native_min"] = min,
+                                ["native_max"] = max,
+                                ["requested"] = requested,
+                                ["unit"] = effective,
+                                ["verified"] = false,
+                                ["trusted"] = true,
+                                ["reason"] = "readback_mismatch"
+                            };
+                        }
                         throw new ToolError("VALUE_READBACK_MISMATCH",
                             effective == "percent"
                                 ? $"RangeValuePattern read back {read} on {min}..{max}, but percent {requested} means {target} (tolerance {tolerance})"
-                                : $"RangeValuePattern read back {read} after requesting {requested} (tolerance {tolerance})");
+                                : $"RangeValuePattern read back {read} after requesting {requested} (tolerance {tolerance})",
+                            "Inspect the current value with app_snapshot and choose a supported value; do not blindly repeat the write.");
+                    }
                     if (extra != null)
                     {
                         extra["unit"] = effective;
@@ -1390,12 +2450,25 @@ public partial class Engine : IDisposable
                         extra["native_value"] = read;
                         extra["native_min"] = min;
                         extra["native_max"] = max;
+                        extra["readback"] = new JsonObject
+                        {
+                            ["applicable"] = true,
+                            ["source"] = "uia:RangeValuePattern.Value",
+                            ["value"] = read,
+                            ["expected_native"] = target,
+                            ["native_min"] = min,
+                            ["native_max"] = max,
+                            ["requested"] = requested,
+                            ["unit"] = effective,
+                            ["verified"] = true,
+                            ["trusted"] = true
+                        };
                     }
                     return "range_value";
                 }
                 throw new ToolError("UNSUPPORTED_PATTERN", "element has no writable ValuePattern or RangeValuePattern", "use action=type with input:\"physical\", or app_cdp for Chromium/Electron");
             case "type":
-                if (text == null) throw new ToolError("BAD_ARGS", "text required");
+                if (text == null) throw new ToolError("BAD_ARGS", "The required text argument is missing.", "Pass the text to append in text.");
                 if (physical)
                 {
                     AssertForegroundAllowed(policy, "app_act.type(physical)");
@@ -1404,7 +2477,32 @@ public partial class Engine : IDisposable
                     if (el.Patterns.Value.IsSupported)
                     {
                         var typedValue = el.Patterns.Value.Pattern.Value.ValueOrDefault ?? "";
-                        if (!typedValue.Contains(text, StringComparison.Ordinal)) throw new ToolError("VALUE_READBACK_MISMATCH", "physical text was not present in ValuePattern readback");
+                        if (extra != null)
+                        {
+                            extra["readback"] = new JsonObject
+                            {
+                                ["applicable"] = true,
+                                ["source"] = "uia:ValuePattern.Value",
+                                ["value"] = typedValue,
+                                ["requested"] = text,
+                                ["verified"] = typedValue.Contains(text, StringComparison.Ordinal),
+                                ["trusted"] = true
+                            };
+                        }
+                        if (!typedValue.Contains(text, StringComparison.Ordinal)) throw new ToolError("VALUE_READBACK_MISMATCH", "Physical text was not present in ValuePattern readback.", "Inspect the control with app_snapshot before deciding whether to type again; avoid duplicate input.");
+                    }
+                    else if (extra != null)
+                    {
+                        extra["readback"] = new JsonObject
+                        {
+                            ["applicable"] = true,
+                            ["source"] = "none",
+                            ["value"] = null,
+                            ["requested"] = text,
+                            ["verified"] = false,
+                            ["trusted"] = false,
+                            ["reason"] = "value_pattern_unsupported"
+                        };
                     }
                     return "physical";
                 }
@@ -1417,12 +2515,25 @@ public partial class Engine : IDisposable
                     var expected = cur + text;
                     el.Patterns.Value.Pattern.SetValue(expected);
                     var read = el.Patterns.Value.Pattern.Value.ValueOrDefault ?? "";
-                    if (read != expected) throw new ToolError("VALUE_READBACK_MISMATCH", $"ValuePattern read back \\\"{Trunc(read)}\\\" after typing");
+                    if (extra != null)
+                    {
+                        extra["readback"] = new JsonObject
+                        {
+                            ["applicable"] = true,
+                            ["source"] = "uia:ValuePattern.Value",
+                            ["value"] = read,
+                            ["expected"] = expected,
+                            ["verified"] = read == expected,
+                            ["trusted"] = true
+                        };
+                    }
+                    if (read != expected) throw new ToolError("VALUE_READBACK_MISMATCH", $"ValuePattern read back \\\"{Trunc(read)}\\\" after typing", "Inspect the current value with app_snapshot and avoid repeating the text until you confirm what was applied.");
                     return "value_append";
                 }
-                throw new ToolError("UNSUPPORTED_PATTERN", "element has no writable ValuePattern for text input", "pass input:\"physical\" or use app_cdp for Chromium/Electron");            case "press":
+                throw new ToolError("UNSUPPORTED_PATTERN", "element has no writable ValuePattern for text input", "pass input:\"physical\" or use app_cdp for Chromium/Electron");
+            case "press":
                 if (text == null || !Enum.TryParse<VirtualKeyShort>(text, true, out var key))
-                    throw new ToolError("BAD_ARGS", "text must be a VirtualKeyShort name, e.g. ENTER, TAB, ESCAPE");
+                    throw new ToolError("BAD_ARGS", "Text is missing or is not a VirtualKeyShort name.", "Pass a key name such as ENTER, TAB, or ESCAPE in text.");
                 if (!physical) throw new ToolError("PHYSICAL_ONLY", "a key press is real input", "pass input:\"physical\" to send it");
                 AssertForegroundAllowed(policy, "app_act.press(physical)");
                 el.Focus();
@@ -1431,20 +2542,23 @@ public partial class Engine : IDisposable
             case "toggle":
                 if (el.Patterns.Toggle.IsSupported) { el.Patterns.Toggle.Pattern.Toggle(); return "toggle"; }
                 if (el.Patterns.SelectionItem.IsSupported) { el.Patterns.SelectionItem.Pattern.Select(); return "selection"; }
-                throw new ToolError("NO_TOGGLE", "element supports neither Toggle nor SelectionItem");
+                throw new ToolError("NO_TOGGLE", "The element supports neither Toggle nor SelectionItem.", "Use app_act action=\"click\" with input=\"physical\" only if a real click is appropriate, or select an element that supports Toggle or SelectionItem.");
             default:
-                throw new ToolError("BAD_ARGS", "action must be click|set_value|type|press|toggle");
+                throw new ToolError("BAD_ARGS", "The requested app_act action is not supported.", "Set action to click, invoke, set_value, type, press, or toggle.");
         }
     }
 
     // ---------- a whole sequence in one call ----------
 
-    string RunSteps(JsonArray steps, JsonObject a)
+    string RunSteps(JsonArray steps, JsonObject a) => RunStepsWithMeta(steps, a).Text;
+
+    ToolOutput RunStepsWithMeta(JsonArray steps, JsonObject a)
     {
         int settleDefault = a["settle_ms"]?.GetValue<int>() ?? 150;
         bool reportChanges = a["changes"]?.GetValue<bool>() ?? true;
         bool stopOnError = a["stop_on_error"]?.GetValue<bool>() ?? true;
         var sb = new StringBuilder();
+        var stepsOut = new JsonArray();
         var all = Stopwatch.StartNew();
         int done = 0, ok = 0;
         foreach (var node in steps)
@@ -1453,36 +2567,42 @@ public partial class Engine : IDisposable
             var st = node as JsonObject ?? new JsonObject();
             var action = st["action"]?.GetValue<string>() ?? "";
             var sw = Stopwatch.StartNew();
+            JsonObject? resolved = null;
+            var stepExtra = new JsonObject();
             try
             {
                 if (action == "wait")
                 {
-                    sb.Append(new JsonObject
+                    var waitLine = new JsonObject
                     {
                         ["i"] = done,
                         ["action"] = "wait",
                         ["ok"] = true,
                         ["result"] = JsonNode.Parse(Wait(st)),
                         ["elapsed_ms"] = sw.ElapsedMilliseconds
-                    }.ToJsonString()).Append('\n');
+                    };
+                    sb.Append(waitLine.ToJsonString()).Append('\n');
+                    stepsOut.Add(waitLine.DeepClone());
                     ok++;
                     continue;
                 }
                 var text = st["text"]?.GetValue<string>();
                 var input = st["input"]?.GetValue<string>() ?? a["input"]?.GetValue<string>() ?? "pattern";
-                var el = ResolveTarget(st);
+                var (el, resolveMeta) = ResolveTargetWithMeta(st);
+                resolved = CaptureResolvedInfo(el, resolveMeta);
                 var target = DescribeTarget(el);
                 var before = reportChanges ? SnapshotNames() : null;
                 // foreground_policy may be set per step or once for the whole call.
                 var pol = st["foreground_policy"] != null ? st : a;
                 bool giveBack = (pol["foreground_policy"]?.GetValue<string>() ?? "forbid") != "allow";
                 var fgWas = giveBack ? NativeWin.GetForegroundWindow() : IntPtr.Zero;
-                var stepExtra = new JsonObject();
+                int stepSettle = st["settle_ms"]?.GetValue<int>() ?? settleDefault;
                 var used = RunAction(el, action, text, input, pol,
                     st["unit"]?.GetValue<string>() ?? a["unit"]?.GetValue<string>(), stepExtra);
-                Thread.Sleep(st["settle_ms"]?.GetValue<int>() ?? settleDefault);
+                Thread.Sleep(stepSettle);
                 if (giveBack) NativeWin.ForceForeground(fgWas);
                 var state = StateOfEl(el);
+                var outcomes = BuildOutcomes(action, true, stepExtra);
                 var line = new JsonObject
                 {
                     ["i"] = done,
@@ -1491,20 +2611,62 @@ public partial class Engine : IDisposable
                     ["used"] = used,
                     ["ok"] = true,
                     ["target"] = target,
+                    ["resolved"] = resolved,
+                    ["resolve_failure"] = null,
+                    ["outcomes"] = outcomes,
                     ["state"] = state,
                     ["elapsed_ms"] = sw.ElapsedMilliseconds
                 };
+                if (stepExtra["readback"] is JsonObject rbOk) line["readback"] = rbOk.DeepClone();
                 var warn = TypeWarning(action, text, state);
                 if (stepExtra["applied_verified"]?.GetValue<bool>() != true && warn != null) line["warning"] = warn;
-                foreach (var kv in stepExtra) line[kv.Key] = kv.Value?.DeepClone();
-                if (before != null) line["changed"] = Diff(before);
+                foreach (var kv in stepExtra)
+                {
+                    if (kv.Key == "readback") continue;
+                    line[kv.Key] = kv.Value?.DeepClone();
+                }
+                if (before != null)
+                {
+                    var (diffJson, diffCounts) = DiffWithCounts(before.Value);
+                    line["changed"] = diffJson;
+                    var capParams = new JsonObject
+                    {
+                        ["action"] = action,
+                        ["input"] = input,
+                        ["changes"] = true,
+                        ["settle_ms"] = stepSettle,
+                        ["cap"] = 4000,
+                        ["diff_max"] = 12
+                    };
+                    var capScope = new JsonObject
+                    {
+                        ["mode"] = "action_changes_diff",
+                        ["step_index"] = done,
+                        ["complete_window_coverage"] = false,
+                        ["can_prove_absence"] = false,
+                        ["ancestry_included"] = false,
+                        ["ancestry_supported"] = false,
+                        ["absence_prohibited_reason"] = "changes_diff_is_capped_name_type_summary_only",
+                        ["cap"] = 4000,
+                        ["diff_max"] = 12
+                    };
+                    line["capture"] = BuildCaptureEnvelope("app_act.changes", capParams, diffCounts, capScope);
+                }
                 sb.Append(line.ToJsonString()).Append('\n');
+                stepsOut.Add(line.DeepClone());
                 ok++;
             }
             catch (Exception ex)
             {
                 var te = ex as ToolError;
-                sb.Append(new JsonObject
+                var rf = te?.Details?["resolve_failure"]?.DeepClone()
+                    ?? (resolved == null ? BuildResolveFailure(te?.Code ?? "INTERNAL", ex.Message, te?.Hint, null, null) : null);
+                var rb = (stepExtra["readback"] as JsonObject)?.DeepClone()
+                    ?? te?.Details?["readback"]?.DeepClone();
+                var outcomes = resolved != null
+                    ? BuildOutcomes(action, false, stepExtra, te?.Code ?? "INTERNAL")
+                    : (te?.Details?["outcomes"]?.DeepClone() ?? BuildOutcomes(action, false, null, te?.Code ?? "INTERNAL"));
+                var errLine = new JsonObject
                 {
                     ["i"] = done,
                     ["action"] = action,
@@ -1512,13 +2674,31 @@ public partial class Engine : IDisposable
                     ["error"] = te?.Code ?? "INTERNAL",
                     ["message"] = ex.Message,
                     ["hint"] = te?.Hint,
+                    ["resolved"] = resolved,
+                    ["resolve_failure"] = rf,
+                    ["outcomes"] = outcomes,
                     ["elapsed_ms"] = sw.ElapsedMilliseconds
-                }.ToJsonString()).Append('\n');
+                };
+                if (rb != null) errLine["readback"] = rb;
+                sb.Append(errLine.ToJsonString()).Append('\n');
+                stepsOut.Add(errLine.DeepClone());
                 if (stopOnError) break;
             }
         }
-        sb.Insert(0, $"# steps ok={ok}/{steps.Count} done={done} elapsed_ms={all.ElapsedMilliseconds}\n");
-        return sb.ToString();
+        long totalElapsed = all.ElapsedMilliseconds;
+        sb.Insert(0, $"# steps ok={ok}/{steps.Count} done={done} elapsed_ms={totalElapsed}\n");
+        var structured = new JsonObject
+        {
+            ["summary"] = new JsonObject
+            {
+                ["ok"] = ok,
+                ["total"] = steps.Count,
+                ["done"] = done,
+                ["elapsed_ms"] = totalElapsed
+            },
+            ["steps"] = stepsOut
+        };
+        return new ToolOutput(sb.ToString(), structured);
     }
 
     string DescribeTarget(AutomationElement el)
@@ -1538,10 +2718,17 @@ public partial class Engine : IDisposable
 
     // ---------- cheap "what changed" ----------
 
+    readonly struct NameSnapshot
+    {
+        public Dictionary<string, string> Map { get; init; }
+        public bool Capped { get; init; }
+    }
+
     // Name+type is enough to answer "did the click land" without dumping the tree again.
-    Dictionary<string, string> SnapshotNames(int cap = 4000)
+    NameSnapshot? SnapshotNames(int cap = 4000)
     {
         var d = new Dictionary<string, string>();
+        bool capped = false;
         using (NewCache(TreeScope.Element).Activate())
         {
             foreach (var k in Win().FindAllDescendants())
@@ -1550,32 +2737,46 @@ public partial class Engine : IDisposable
                 if (string.IsNullOrWhiteSpace(nm)) continue;
                 var key = k.Properties.ControlType.ValueOrDefault + "|" + Trunc(nm);
                 d[key] = k.Properties.IsEnabled.ValueOrDefault ? "on" : "off";
-                if (d.Count >= cap) break;
+                if (d.Count >= cap) { capped = true; break; }
             }
         }
-        return d;
+        return new NameSnapshot { Map = d, Capped = capped };
     }
 
-    JsonObject Diff(Dictionary<string, string> before, int max = 12)
+    JsonObject Diff(NameSnapshot before, int max = 12) => DiffWithCounts(before, max).DiffJson;
+
+    (JsonObject DiffJson, JsonObject CountsJson) DiffWithCounts(NameSnapshot before, int max = 12)
     {
-        var after = SnapshotNames();
-        var added = after.Keys.Where(k => !before.ContainsKey(k)).Take(max).ToList();
-        var removed = before.Keys.Where(k => !after.ContainsKey(k)).Take(max).ToList();
-        var toggled = after.Where(kv => before.TryGetValue(kv.Key, out var b) && b != kv.Value)
-                           .Select(kv => kv.Key).Take(max).ToList();
+        var afterSnap = SnapshotNames() ?? new NameSnapshot { Map = new Dictionary<string, string>(), Capped = false };
+        var beforeMap = before.Map;
+        var after = afterSnap.Map;
+        var addedAll = after.Keys.Where(k => !beforeMap.ContainsKey(k)).ToList();
+        var removedAll = beforeMap.Keys.Where(k => !after.ContainsKey(k)).ToList();
+        var toggledAll = after.Where(kv => beforeMap.TryGetValue(kv.Key, out var b) && b != kv.Value)
+                           .Select(kv => kv.Key).ToList();
         var o = new JsonObject();
-        if (added.Count > 0) o["added"] = new JsonArray(added.Select(x => (JsonNode)x).ToArray());
-        if (removed.Count > 0) o["removed"] = new JsonArray(removed.Select(x => (JsonNode)x).ToArray());
-        if (toggled.Count > 0) o["enabled_changed"] = new JsonArray(toggled.Select(x => (JsonNode)x).ToArray());
+        if (addedAll.Count > 0) o["added"] = new JsonArray(addedAll.Take(max).Select(x => (JsonNode)x).ToArray());
+        if (removedAll.Count > 0) o["removed"] = new JsonArray(removedAll.Take(max).Select(x => (JsonNode)x).ToArray());
+        if (toggledAll.Count > 0) o["enabled_changed"] = new JsonArray(toggledAll.Take(max).Select(x => (JsonNode)x).ToArray());
         if (o.Count == 0) o["none"] = true;
-        return o;
+        var counts = new JsonObject
+        {
+            ["before_count"] = beforeMap.Count,
+            ["after_count"] = after.Count,
+            ["added"] = addedAll.Count,
+            ["removed"] = removedAll.Count,
+            ["enabled_changed"] = toggledAll.Count,
+            ["before_capped"] = before.Capped,
+            ["after_capped"] = afterSnap.Capped
+        };
+        return (o, counts);
     }
 
     // ---------- wait ----------
 
     string Wait(JsonObject a)
     {
-        var name = a["name_contains"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "name_contains required");
+        var name = a["name_contains"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "The required name_contains argument is missing.", "Pass the window-name substring to wait for in name_contains.");
         var state = a["state"]?.GetValue<string>() ?? "appear";
         int timeout = a["timeout_ms"]?.GetValue<int>() ?? 5000;
         var sw = Stopwatch.StartNew();
@@ -1588,7 +2789,7 @@ public partial class Engine : IDisposable
             if ((state == "appear") == present) return Json(new { ok = true, state, elapsed_ms = sw.ElapsedMilliseconds });
             Thread.Sleep(200);
         }
-        throw new ToolError("WAIT_TIMEOUT", $"'{name}' did not {state} within {timeout}ms");
+        throw new ToolError("WAIT_TIMEOUT", $"No matching element {state} within {timeout} ms for name_contains '{name}'.", "Call app_snapshot to inspect the current UI, then verify the name_contains text and whether the requested state has already changed.");
     }
 
     // ---------- helpers ----------
@@ -1609,7 +2810,7 @@ public partial class Engine : IDisposable
         return ChromiumHosts.Any(h => name.Contains(h));
     }
 
-    AutomationElement Win() => win ?? throw new ToolError("NOT_ATTACHED", "call app_launch or app_attach first");
+    AutomationElement Win() => win ?? throw new ToolError("NOT_ATTACHED", "No application window is attached.", "Call app_launch or app_attach before using app_snapshot, app_act, or app_wait; app_window can be used without attaching.");
     static string Trunc(string? s) => s == null ? "" : (s.Length > 60 ? s[..60] + "…" : s).Replace("\n", " ");
     static string Json(object o) => JsonSerializer.Serialize(o);
     public void Dispose()
@@ -1646,7 +2847,7 @@ public static class Tools
             ["action"] = S("subscribe|poll|status|unsubscribe"),
             ["window"] = new JsonObject { ["type"] = "object", ["properties"] = new JsonObject {
                 ["pid"] = I("window pid"), ["title_contains"] = S("window title substring") } },
-            ["kinds"] = new JsonObject { ["type"] = "array", ["items"] = S("structure|property|appear|gone|focus") },
+            ["kinds"] = new JsonObject { ["type"] = "array", ["items"] = S("structure|property|appear|gone|focus|window_opened (default excludes window_opened; pass window_opened explicitly to enable)") },
             ["debounce_ms"] = I("0..1000; default 80"), ["lease_s"] = I("1..900; default 60"),
             ["subscription_id"] = S("subscription ID"), ["since"] = S("subscription cursor"),
             ["limit"] = I("1..256; default 64"), ["max_bytes"] = I("512..262144; default 16384"),
@@ -1657,6 +2858,7 @@ public static class Tools
         Tool("app_launch", "Start an app (adds --force-renderer-accessibility only for Electron/Chromium hosts) and attach to its main window. Preloads the tree unless preload=false.",
             new JsonObject { ["path"] = S("exe path"), ["args"] = S("arguments"), ["title_contains"] = S("window title substring; use when the launcher exits early"),
                 ["force_accessibility"] = B("add --force-renderer-accessibility; default: only for known Chromium/Electron hosts"),
+                ["preload"] = B("default true; false skips the preload pass and returns nodes=null"),
                 ["preload_ms"] = I("how long to wait for a lazily-built tree; default 1500, stops early when the node count settles"),
                 ["timeout_ms"] = I("default 30000") }, "path"),
         Tool("app_attach", "Attach to an already running window by title substring or pid. Preloads the tree (Electron/Chromium build it lazily) unless preload=false.",
@@ -1676,23 +2878,55 @@ public static class Tools
                 ["expression"] = S("JS for eval"), ["key"] = S("Enter | Tab | Escape | Backspace | ArrowDown | ArrowUp"),
                 ["clear_first"] = B("empty the box first, default false"), ["url_contains"] = S("page url filter"),
                 ["title_contains"] = S("page title filter"), ["timeout_ms"] = I("default 15000") }),
-        Tool("app_snapshot", "Return the control tree as text with snapshot-scoped ids (e1, e2...). Ids die on the next snapshot.",
-            new JsonObject { ["interactive_only"] = B("default true"), ["max_nodes"] = I("default 600"), ["since"] = S("optional event cursor; returns JSON delta") }),
-        EventDefinition(),
-        Tool("app_act", "Act on an element, addressed either by a snapshot id or by a live target {type|name|name_contains|aid}[+index] - a target is looked up in the live tree each time, so it survives earlier steps. Pass steps[] to run a sequence in ONE call; every step reports post-state and (changes, default true) what appeared/vanished, so no screenshot and no re-snapshot is needed between steps.",
+        Tool("app_snapshot", "Return the control tree as text with snapshot-scoped ids (e1, e2...). Ids die on the next snapshot. Optional include_ancestry=true adds read-only window-rooted ancestor chain evidence for full snapshots only (rejected with since).",
             new JsonObject {
-                ["id"] = S("e-id from the latest snapshot"),
+                ["interactive_only"] = B("default true"),
+                ["max_nodes"] = I("default 600"),
+                ["breadth_first"] = B("traverse breadth-first (shallow layers first); default false"),
+                ["skip_zero_rect"] = B("omit rows whose BoundingRectangle is 0x0; default false"),
+                ["include_ancestry"] = B("default false; when true on a full snapshot, include deduplicated read-only window-rooted ancestry table and per-node ancestor chain evidence (rejected when combined with since)"),
+                ["ancestry_max_depth"] = I("optional max ancestor chain depth when include_ancestry=true; default 64, range 0..256"),
+                ["ancestry_max_bytes"] = I("optional max UTF-8 JSON byte budget for ancestry payload when include_ancestry=true; default 524288, range 256..4194304"),
+                ["since"] = S("optional event cursor; returns JSON delta (cannot be combined with include_ancestry=true)") }),
+        EventDefinition(),
+        Tool("app_act", "Act on an element addressed by a generation-qualified snapshot id, a structured window-rooted complete path selector (mutually exclusive with id and ordinary selector fields), or a live target {type|name|name_contains|aid}[+index]. Pass steps[] to run a sequence in ONE call; every step reports pre-action resolved identity, post-state, and (changes, default true) tree diff.",
+            new JsonObject {
+                ["id"] = S("generation-qualified e-id from the latest snapshot (mutually exclusive with path)"),
+                ["path"] = new JsonObject {
+                    ["type"] = "object",
+                    ["description"] = "optional window-rooted complete ancestor path selector (mutually exclusive with id and ordinary selector fields; level-by-level FindAllChildren with strict unique match): {segments: [[aid|null, name, control_type], ...], target: {type, name?, automation_id?}, completeness: \"complete\", snapshot_generation, collector_instance_id?, window_hwnd?, capture_id?, max_depth?, max_nodes?}",
+                    ["properties"] = new JsonObject {
+                        ["segments"] = new JsonObject { ["type"] = "array", ["description"] = "complete ancestor tuples [automation_id_or_null, name, control_type] from depth 0 to direct parent (empty [] for window direct child)" },
+                        ["target"] = new JsonObject {
+                            ["type"] = "object",
+                            ["properties"] = new JsonObject {
+                                ["type"] = S("required UIA ControlType of target element"),
+                                ["name"] = S("optional exact case-sensitive target Name"),
+                                ["automation_id"] = S("optional exact case-sensitive target AutomationId")
+                            },
+                            ["required"] = new JsonArray("type")
+                        },
+                        ["completeness"] = S("must be \"complete\"; partial or unknown chains are rejected with PATH_INCOMPLETE"),
+                        ["snapshot_generation"] = I("required active snapshot generation matching the attached window"),
+                        ["collector_instance_id"] = S("optional active collector instance ID; mismatch returns STALE_ID"),
+                        ["window_hwnd"] = S("optional attached window HWND (hex 0x... or decimal); mismatch returns WINDOW_MISMATCH"),
+                        ["capture_id"] = S("optional source capture_id echoed into resolved.path_evidence"),
+                        ["max_depth"] = I("optional max ancestor depth budget; default 64, range 0..256"),
+                        ["max_nodes"] = I("optional max live children inspected across traversal; default 2000, range 1..10000")
+                    },
+                    ["required"] = new JsonArray("segments", "target", "completeness", "snapshot_generation")
+                },
                 ["input"] = S("pattern (default: UIA patterns only, never touches the mouse or keyboard) | physical (real mouse/keyboard)"),
-                ["target"] = new JsonObject { ["type"] = "object", ["description"] = "selector: {type, name, name_contains, aid, anchor, index}" },
+                ["target"] = new JsonObject { ["type"] = "object", ["description"] = "selector: {type, name, name_contains, aid, anchor, index} or {path} (do not mix path with id or ordinary selector fields)" },
                 ["type"] = S("ControlType name (shorthand for target.type)"),
                 ["name"] = S("exact Name (shorthand for target.name)"),
                 ["name_contains"] = S("Name substring (shorthand for target.name_contains)"),
                 ["aid"] = S("AutomationId (shorthand for target.aid)"),
-                ["index"] = I("0-based pick when several elements match; omit to require a unique match"),
-                ["action"] = S("click|set_value|type|press|toggle (single-step form)"),
+                ["index"] = I("0-based pick when several elements match; omit to require a unique match (forbidden with path)"),
+                ["action"] = S("click|invoke|set_value|type|press|toggle (single-step form)"),
                 ["text"] = S("value / text / key name"),
                 ["unit"] = S("set_value only: auto (default, same as native) | native (the control's own Min..Max) | percent (0..100). Common-control trackbars (msctls_trackbar32) answer ValuePattern in percent, so auto is native: the caller's value is converted from the control's Min..Max and verified against TBM_GETPOS; the receipt then carries unit/requested/applied/applied_verified/native_value/native_min/native_max"),
-                ["steps"] = new JsonObject { ["type"] = "array", ["description"] = "sequence: [{action|wait, id|target|type|name|name_contains|aid|index, text, settle_ms}]" },
+                ["steps"] = new JsonObject { ["type"] = "array", ["description"] = "sequence: [{action|wait, id|path|target|type|name|name_contains|aid|index, text, settle_ms}]" },
                 ["changes"] = B("report appeared/removed/enabled-changed nodes; default true for steps, false for a single act"),
                 ["stop_on_error"] = B("stop the sequence at the first failed step; default true"),
                 ["foreground_policy"] = S("allow|allow_on_idle|forbid (default forbid): whether physical input may take the foreground; also settable per step"),

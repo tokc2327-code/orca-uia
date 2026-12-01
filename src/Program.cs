@@ -62,9 +62,11 @@ static void Run(BlockingCollection<string?> queue)
             switch (method)
             {
                 case "initialize":
+                    var negotiatedProtocol = req["params"]?["protocolVersion"]?.GetValue<string>() ?? "2025-03-26";
+                    engine.NegotiatedProtocolVersion = negotiatedProtocol;
                     result = new JsonObject
                     {
-                        ["protocolVersion"] = req["params"]?["protocolVersion"]?.GetValue<string>() ?? "2025-03-26",
+                        ["protocolVersion"] = negotiatedProtocol,
                         ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
                         ["serverInfo"] = new JsonObject { ["name"] = "orca-uia", ["version"] = serverVersion }
                     };
@@ -107,13 +109,27 @@ static JsonNode CallTool(Engine engine, string name, JsonObject args)
 {
     try
     {
-        string text = engine.Dispatch(name, args);
-        return Wrap(text, false);
+        var output = engine.DispatchWithMeta(name, args);
+        return Wrap(output.Text, false, output.StructuredContent);
     }
     catch (ToolError te)
     {
         // Structured, machine-readable failure so the agent can pick a recovery action.
-        return Wrap(JsonSerializer.Serialize(new { error = te.Code, message = te.Message, hint = te.Hint }), true);
+        var errObj = new JsonObject
+        {
+            ["error"] = te.Code,
+            ["message"] = te.Message,
+            ["hint"] = te.Hint
+        };
+        if (te.Details != null)
+        {
+            foreach (var kv in te.Details)
+            {
+                if (!errObj.ContainsKey(kv.Key))
+                    errObj[kv.Key] = kv.Value?.DeepClone();
+            }
+        }
+        return Wrap(errObj.ToJsonString(), true, te.Details != null ? errObj.DeepClone() : null);
     }
     catch (Exception ex)
     {
@@ -121,11 +137,16 @@ static JsonNode CallTool(Engine engine, string name, JsonObject args)
     }
 }
 
-static JsonNode Wrap(string text, bool isError) => new JsonObject
+static JsonNode Wrap(string text, bool isError, JsonNode? structuredContent = null)
 {
-    ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
-    ["isError"] = isError
-};
+    var res = new JsonObject
+    {
+        ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }),
+        ["isError"] = isError
+    };
+    if (structuredContent != null) res["structuredContent"] = structuredContent;
+    return res;
+}
 
 // Win32 message pump for the STA thread. UIA/COM deliver cross-apartment calls as posted
 // window messages; without a pump those calls sit in the queue until a timeout fires.

@@ -2,7 +2,7 @@
 
 # orca-uia
 
-**0.6.0**
+**0.7.0**
 
 **面向 AI agent 的 Windows UI Automation MCP 服务:优先用 Pattern,默认不碰鼠标键盘。**
 
@@ -75,8 +75,13 @@ dotnet publish src/OrcaUia.csproj -c Release -r win-x64
 
 - `examples/cordis.patch.example.yml` 是同一件事的 DeepSeek Harness 插件包写法。
 - `clients/uia-driver.cjs` 是一个很小的脚本驱动器,不开 agent 也能测:给它一份 JSON 任务
-  (`{ "title": "窗口标题", "steps": [{ "tool": "app_snapshot", "args": {} }] }`),它会拉起服务、按步执行并打印回执;用 `ORCA_UIA_EXE` 指向你的构建。
+  (`{ "title": "窗口标题", "steps": [{ "tool": "app_snapshot", "args": {} }] }`),它会拉起服务、按步执行并打印回执;用 `ORCA_UIA_EXE` 指向你的构建(未指定时也会自动查找同目录 `orca-uia.exe` 与 `dist/win-x64/orca-uia.exe`)。
 - 参数、返回、元素 ID 作用域、错误码的完整说明见 [docs/mcp-contract.md](docs/mcp-contract.md)。
+
+### 4. 知识层与包内外依赖边界
+
+- **单文件 MCP 服务(`dist/win-x64/orca-uia.exe`)**:已内置 .NET 8 Windows 运行时与 FlaUI 5.0 / UIA3 依赖(`--self-contained`、`PublishSingleFile=true`),可独立启动,无需预装 .NET 运行时。
+- **知识层(`knowledge/cli.mjs`,可选)**:提供本地 SQLite 存储、受证据约束的 Skill 编译、多步运行(`run-skill`)及验收套件(`step-readback-accept`、`skill-accept`、`refute-accept`、`path-accept`、`ancestry-accept`)。包外运行依赖 **Node.js 24+**(`node:sqlite`)与外部 `orca-uia.exe` 采集器(默认按 `--exe` > `ORCA_UIA_EXE` > `dist/win-x64/orca-uia.exe` > `./orca-uia.exe` > `src/bin/Release/net8.0-windows/orca-uia.exe` 查找);验收套件还会调用 `pwsh`。详见 [knowledge/README.md](knowledge/README.md)。
 
 ---
 
@@ -89,9 +94,9 @@ dotnet publish src/OrcaUia.csproj -c Release -r win-x64
 | `app_warmup` | 轮询后代节点数直到稳定——Electron 树是懒构建的,这通常就是空树的解法 | `min_nodes`、`timeout_ms` |
 | `app_window` | 列出 / 显示 / 隐藏 / 聚焦顶层 `HWND`,包括 UIA 看不见的隐藏窗口和托盘窗口 | `action`(`list\|show\|hide\|focus`)、`pid`、`title_contains`、`class_contains` |
 | `app_cdp` | 用 DevTools 协议直接驱动 Chromium/Electron 的 `contenteditable` 与 DOM(零系统输入) | `action`(`targets\|eval\|focus\|insert_text\|clear\|click\|wait_for\|key`)、`port`、`selector`、`text` |
-| `app_snapshot` | 把可见控件树导成紧凑文本,带快照作用域的 ID(`e1`、`e2`…)和状态标记。可选 `since`(事件游标)改为返回 JSON 增量,只含出现、消失和属性变化 | `interactive_only`、`max_nodes`、`since` |
-| `app_events` | 订阅窗口作用域的 UIA 事件,再按游标拉取、查看状态或退订(最多 4 个活跃订阅) | `action`(`subscribe\|poll\|status\|unsubscribe`)、`window`、`kinds`、`subscription_id`、`since` |
-| `app_act` | 按快照 ID 或实时选择器执行单步动作或多步 `steps[]` 序列,返回动作后状态与差异。`set_value` 可带 `unit`(`auto` / `native` / `percent`),TrackBar 写入会用控件自己的位置核对 | `id` 或 `target`、`action`(`click\|set_value\|type\|press\|toggle`)、`input`(`pattern\|physical`)、`unit`、`steps[]`、`changes` |
+| `app_snapshot` | 把可见控件树导成紧凑文本,带快照作用域 ID(`e1`、`e2`…)与 `max_depth` 表头,可选开启只读窗口根祖先链证据(`include_ancestry=true`,仅全量快照),或用 `since` 轮询增量 JSON | `interactive_only`、`max_nodes`、`breadth_first`、`skip_zero_rect`、`include_ancestry`、`ancestry_max_depth`、`ancestry_max_bytes`、`since` |
+| `app_events` | 订阅窗口作用域 UIA 事件(或显式启用 `window_opened` 监听当前 `app_attach` PID 的新窗口)、轮询游标、查状态或取消(最多 4 个活跃订阅) | `action`(`subscribe\|poll\|status\|unsubscribe`)、`window`、`kinds`、`subscription_id`、`since`、`limit`、`max_bytes` |
+| `app_act` | 按带世代限定的快照 ID、限定于当前窗口的完整祖先 `path` 选择器（基于 `FindAllChildren` 逐层唯一匹配）或实时选择器执行单步动作或多步 `steps[]` 序列,返回动作前 `resolved` 身份、动作后状态与差异。`set_value` 可带 `unit`(`auto` / `native` / `percent`),TrackBar 写入会用控件自己的位置核对 | `id`、`path`（禁止与 `id`/普通选择器混用）或 `target`、`action`(`click\|set_value\|type\|press\|toggle`)、`input`(`pattern\|physical`)、`unit`、`steps[]`、`changes` |
 | `app_wait` | 等一个名字含某子串的元素出现或消失 | `name_contains`、`state`(`appear\|gone`)、`timeout_ms` |
 | `app_shot` | 用 `PrintWindow`(`PW_RENDERFULLCONTENT`)把单个窗口存成 PNG,给看得懂图的客户端兜底 | `path`、`title_contains`、`pid` |
 
@@ -158,9 +163,9 @@ pwsh -File tests\foreground-sentinel.ps1 `
 ## 架构与已知边界
 
 - **单条 STA 线程 + 消息泵**:`Program.cs` 用一条专用读线程读 `stdin`,所有 UIA3/COM 调用都投递到同一条 STA 工作线程,并显式跑 Win32 的 `PeekMessage`/`DispatchMessage` 泵,避免跨单元 COM 超时。
-- **结构化错误**:失败返回 `{ "error": "<CODE>", "message": "...", "hint": "..." }`(`NOT_FOUND`、`AMBIGUOUS_MATCH`、`UNKNOWN_ID`、`UNSUPPORTED_PATTERN`、`CDP_UNAVAILABLE` 等),agent 可以确定性地自我纠正。事件订阅另有 `EVENTS_BUSY`、`EVENTS_UNKNOWN_SUBSCRIPTION`、`EVENTS_BAD_CURSOR`、`EVENTS_CURSOR_STALE`、`EVENTS_MAX_BYTES`、`EVENTS_LEASE_EXPIRED`、`EVENTS_TARGET_GONE`、`EVENTS_UNSUBSCRIBED`、`EVENTS_CLEANUP_FAILED`。
+- **结构化错误**:失败返回 `{ "error": "<CODE>", "message": "...", "hint": "..." }`(`NOT_FOUND`、`AMBIGUOUS_MATCH`、`UNKNOWN_ID`、`STALE_ID`、`UNSUPPORTED_PATTERN`、`VALUE_OUT_OF_RANGE`、`VALUE_READBACK_MISMATCH`、`NO_GROUND_TRUTH`、`CDP_UNAVAILABLE` 等),agent 可以确定性地自我纠正。事件订阅另有 `EVENTS_BUSY`、`EVENTS_UNKNOWN_SUBSCRIPTION`、`EVENTS_BAD_CURSOR`、`EVENTS_CURSOR_STALE`、`EVENTS_MAX_BYTES`、`EVENTS_LEASE_EXPIRED`、`EVENTS_TARGET_GONE`、`EVENTS_UNSUBSCRIBED`、`EVENTS_CLEANUP_FAILED`、`EVENTS_WATCHER_FAILED`。
 - **`set_value` 的地面真值**:`unit` 取 `auto`(默认,按 `native` 处理)、`native`(控件自己的 Min..Max)或 `percent`(0..100),其他值报 `BAD_ARGS`。Win32 TrackBar 的 ValuePattern 讲的是百分比,所以 native 写入会先按控件范围换算,再用 `TBM_GETPOS` 核对真值。对不上报 `VALUE_READBACK_MISMATCH`,超出范围报 `VALUE_OUT_OF_RANGE`;TrackBar 范围退化(`Max <= Min`)且控件像 Slider 或 Spin,或在只讲百分比、没有可读位置、也没有 RangeValuePattern 的滑杆上用数字要求 `unit="native"`,报 `NO_GROUND_TRUTH`。
-- **快照 ID 只在最新一份快照里有效。** 服务端会重解析,但新快照会从 `e1` 重新编号:一个旧 ID 如果恰好撞上当前存在的编号,会解析到**新**条目。拍完新快照就丢掉旧 ID,或者用实时选择器(`{type, name, name_contains, aid}`)。
+- **快照 ID 与窗口根 `path` 选择器边界**：快照 ID 绑定 `snapshot_generation` 与采集器实例（`0.7.0` 起默认硬拒裸 `eN`，需传 `qualified_id` 或 `snapshot_generation`）。`app_act` 可选 `path` 选择器限定于当前附加窗口与当前世代，在实时树上严格用 `FindAllChildren` 逐层走边并要求 `completeness: "complete"` 与唯一候选（`candidate_count === 1`）；禁止与 `id` 或普通选择器字段混用（`BAD_ARGS`），对部分链（`PATH_INCOMPLETE`）、实时不可读边（`PATH_UNREADABLE_EDGE`）、跨窗口（`WINDOW_MISMATCH`）、预算耗尽（`PATH_BUDGET_EXCEEDED`）、过期世代/跨实例（`STALE_ID`）与同路径歧义（`AMBIGUOUS_MATCH`）一律零动作拒绝（`resolved: null` + `resolve_failure`）。虚拟化未实例化控件不在实时 UIA 树中（报 `NOT_FOUND`，不能证明不存在）；`window_opened` 轻骨架仅供阅读、不含可寻址编号。
 - **Windows 侧的已知边界:**
   - **UIPI**:中等完整性级别的 `orca-uia` 进程无法操作提权的(管理员)窗口,除非做 `uiAccess` 签名。失败表现为空树,而不是报错。
   - **Electron 编辑器**:`contenteditable` 不认 UIA 的 `ValuePattern`,也没有 `HWND`;用 `--remote-debugging-port=<port>` 启动目标,然后走 `app_cdp`。
