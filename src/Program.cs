@@ -49,47 +49,116 @@ static void Run(BlockingCollection<string?> queue)
 
         JsonNode? req;
         try { req = JsonNode.Parse(raw); } catch { continue; }
-        if (req == null) continue;
+        if (req is not JsonObject reqObj) continue;
 
-        var id = req["id"];
-        var method = req["method"]?.GetValue<string>() ?? "";
+        var id = reqObj["id"];
         if (id == null) continue; // notifications (e.g. notifications/initialized): no reply
 
         JsonNode? result = null;
         JsonObject? error = null;
         try
         {
-            switch (method)
+            string method = "";
+            if (reqObj.TryGetPropertyValue("method", out var methodNode) && methodNode is not null)
             {
-                case "initialize":
-                    var negotiatedProtocol = req["params"]?["protocolVersion"]?.GetValue<string>() ?? "2025-03-26";
-                    engine.NegotiatedProtocolVersion = negotiatedProtocol;
-                    result = new JsonObject
+                if (methodNode is JsonValue mv && mv.GetValueKind() == JsonValueKind.String && mv.TryGetValue<string>(out var m))
+                    method = m;
+                else
+                    error = new JsonObject { ["code"] = -32600, ["message"] = "Invalid Request: 'method' must be a string." };
+            }
+
+            if (error == null)
+            {
+                switch (method)
+                {
+                    case "initialize":
                     {
-                        ["protocolVersion"] = negotiatedProtocol,
-                        ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
-                        ["serverInfo"] = new JsonObject { ["name"] = "orca-uia", ["version"] = serverVersion }
-                    };
-                    break;
-                case "ping":
-                    result = new JsonObject();
-                    break;
-                case "tools/list":
-                    result = new JsonObject { ["tools"] = Tools.Definitions() };
-                    break;
-                case "tools/call":
-                    var name = req["params"]?["name"]?.GetValue<string>() ?? "";
-                    var args = req["params"]?["arguments"] as JsonObject ?? new JsonObject();
-                    // Pump on both sides of a call: messages that piled up while the previous
-                    // tool was running get dispatched, and anything the call itself posted is
-                    // drained before the next one starts.
-                    Pump.Drain();
-                    result = CallTool(engine, name, args);
-                    Pump.Drain();
-                    break;
-                default:
-                    error = new JsonObject { ["code"] = -32601, ["message"] = "method not found: " + method };
-                    break;
+                        var negotiatedProtocol = "2025-03-26";
+                        if (reqObj.TryGetPropertyValue("params", out var initParamsNode) && initParamsNode is not null)
+                        {
+                            if (initParamsNode is not JsonObject initParams)
+                            {
+                                error = new JsonObject { ["code"] = -32602, ["message"] = "Invalid params: expected object." };
+                                break;
+                            }
+                            if (initParams.TryGetPropertyValue("protocolVersion", out var protoNode) && protoNode is not null)
+                            {
+                                if (protoNode is JsonValue pv && pv.GetValueKind() == JsonValueKind.String && pv.TryGetValue<string>(out var pvStr))
+                                    negotiatedProtocol = pvStr;
+                                else
+                                {
+                                    error = new JsonObject { ["code"] = -32602, ["message"] = "Invalid params: 'protocolVersion' must be a string." };
+                                    break;
+                                }
+                            }
+                        }
+                        engine.NegotiatedProtocolVersion = negotiatedProtocol;
+                        result = new JsonObject
+                        {
+                            ["protocolVersion"] = negotiatedProtocol,
+                            ["capabilities"] = new JsonObject { ["tools"] = new JsonObject() },
+                            ["serverInfo"] = new JsonObject { ["name"] = "orca-uia", ["version"] = serverVersion }
+                        };
+                        break;
+                    }
+                    case "ping":
+                        result = new JsonObject();
+                        break;
+                    case "tools/list":
+                        result = new JsonObject { ["tools"] = Tools.Definitions() };
+                        break;
+                    case "tools/call":
+                    {
+                        if (!reqObj.TryGetPropertyValue("params", out var paramsNode) || paramsNode is null)
+                        {
+                            Pump.Drain();
+                            result = CallTool(engine, "", new JsonObject());
+                            Pump.Drain();
+                            break;
+                        }
+                        if (paramsNode is not JsonObject paramsObj)
+                        {
+                            error = new JsonObject { ["code"] = -32602, ["message"] = "Invalid params: expected 'params' to be a JSON object." };
+                            break;
+                        }
+                        string name = "";
+                        ToolError? preError = null;
+                        if (paramsObj.TryGetPropertyValue("name", out var nameNode) && nameNode is not null)
+                        {
+                            if (nameNode is JsonValue nv && nv.GetValueKind() == JsonValueKind.String && nv.TryGetValue<string>(out var parsedName))
+                                name = parsedName;
+                            else
+                                preError = Engine.WrongTypeError("name", "string", nameNode, "Pass the tool name as a string in params.name.");
+                        }
+                        JsonObject? args = null;
+                        if (preError is null)
+                        {
+                            if (!paramsObj.TryGetPropertyValue("arguments", out var argsNode))
+                            {
+                                args = new JsonObject();
+                            }
+                            else if (argsNode is JsonObject argsObj)
+                            {
+                                args = argsObj;
+                            }
+                            else
+                            {
+                                preError = Engine.WrongTypeError("arguments", "object", argsNode,
+                                    "Pass tool arguments as a JSON object in params.arguments, or omit arguments when no parameters are needed.");
+                            }
+                        }
+                        // Pump on both sides of a call: messages that piled up while the previous
+                        // tool was running get dispatched, and anything the call itself posted is
+                        // drained before the next one starts.
+                        Pump.Drain();
+                        result = preError is not null ? FormatToolError(preError) : CallTool(engine, name, args!);
+                        Pump.Drain();
+                        break;
+                    }
+                    default:
+                        error = new JsonObject { ["code"] = -32601, ["message"] = "method not found: " + method };
+                        break;
+                }
             }
         }
         catch (Exception ex)
@@ -105,6 +174,26 @@ static void Run(BlockingCollection<string?> queue)
     stdout.Flush();
 }
 
+static JsonNode FormatToolError(ToolError te)
+{
+    // Structured, machine-readable failure so the agent can pick a recovery action.
+    var errObj = new JsonObject
+    {
+        ["error"] = te.Code,
+        ["message"] = te.Message,
+        ["hint"] = te.Hint
+    };
+    if (te.Details != null)
+    {
+        foreach (var kv in te.Details)
+        {
+            if (!errObj.ContainsKey(kv.Key))
+                errObj[kv.Key] = kv.Value?.DeepClone();
+        }
+    }
+    return Wrap(errObj.ToJsonString(), true, te.Details != null ? errObj.DeepClone() : null);
+}
+
 static JsonNode CallTool(Engine engine, string name, JsonObject args)
 {
     try
@@ -114,22 +203,7 @@ static JsonNode CallTool(Engine engine, string name, JsonObject args)
     }
     catch (ToolError te)
     {
-        // Structured, machine-readable failure so the agent can pick a recovery action.
-        var errObj = new JsonObject
-        {
-            ["error"] = te.Code,
-            ["message"] = te.Message,
-            ["hint"] = te.Hint
-        };
-        if (te.Details != null)
-        {
-            foreach (var kv in te.Details)
-            {
-                if (!errObj.ContainsKey(kv.Key))
-                    errObj[kv.Key] = kv.Value?.DeepClone();
-            }
-        }
-        return Wrap(errObj.ToJsonString(), true, te.Details != null ? errObj.DeepClone() : null);
+        return FormatToolError(te);
     }
     catch (Exception ex)
     {

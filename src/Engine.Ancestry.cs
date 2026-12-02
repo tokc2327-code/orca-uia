@@ -169,14 +169,8 @@ public partial class Engine
 
     static int ResolveAncestryBudgetParam(JsonObject a, string key, string envKey, int fallback, int low, int high)
     {
-        if (a[key] is not null)
+        if (OptionalInt(a, key) is int val)
         {
-            int val;
-            try { val = a[key]!.GetValue<int>(); }
-            catch
-            {
-                throw new ToolError("BAD_ARGS", $"The {key} parameter must be an integer.", $"Set {key} to an integer from {low} through {high}.");
-            }
             if (val < low || val > high)
                 throw new ToolError("BAD_ARGS", $"The {key} value {val} is outside the allowed range {low}..{high}.", $"Set {key} to an integer from {low} through {high}.");
             return val;
@@ -188,15 +182,8 @@ public partial class Engine
         return fallback;
     }
 
-    static bool ParseOptionalBoolArg(JsonObject a, string key, bool fallback = false)
-    {
-        if (!a.ContainsKey(key) || a[key] is null) return fallback;
-        try { return a[key]!.GetValue<bool>(); }
-        catch
-        {
-            throw new ToolError("BAD_ARGS", $"The {key} parameter must be a boolean.", $"Pass {key}: true or {key}: false.");
-        }
-    }
+    static bool ParseOptionalBoolArg(JsonObject a, string key, bool fallback = false) =>
+        OptionalBoolOrDefault(a, key, fallback);
 
     AncestryRecord CaptureWindowRootAncestryRecord(AutomationElement rootWin, long hwnd)
     {

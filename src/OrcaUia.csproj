@@ -39,7 +39,7 @@
 
   <Target Name="GenerateOrcaUiaBuildInfo" BeforeTargets="CoreCompile">
     <ItemGroup>
-      <_OrcaSourceFiles Include="$(MSBuildProjectFullPath);app.manifest;Program.cs;Engine.cs;Engine.Ancestry.cs;Engine.PathSelector.cs;Engine.Events.cs;Engine.WindowEvents.cs" />
+      <_OrcaSourceFiles Include="$(MSBuildProjectFullPath);app.manifest;Program.cs;Engine.cs;Engine.Args.cs;Engine.Ancestry.cs;Engine.PathSelector.cs;Engine.Events.cs;Engine.WindowEvents.cs" />
     </ItemGroup>
     <GetFileHash Files="@(_OrcaSourceFiles)" Algorithm="SHA256">
       <Output TaskParameter="Items" ItemName="_OrcaSourceHashes" />

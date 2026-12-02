@@ -154,7 +154,7 @@ public partial class Engine
     {
         val = null;
         if (node == null) return true;
-        if (node is JsonValue jv && jv.TryGetValue<string>(out var s))
+        if (node is JsonValue jv && jv.GetValueKind() == System.Text.Json.JsonValueKind.String && jv.TryGetValue<string>(out var s))
         {
             val = s;
             return true;
@@ -207,18 +207,18 @@ public partial class Engine
                 new JsonObject { ["conflicting_keys"] = new JsonArray(mixedKeys.Select(k => (JsonNode)k).ToArray()) });
     }
 
-    ParsedPathSpec ParseAndValidatePathSpec(JsonObject a, JsonNode? pathNode)
+    ParsedPathSpec ParseAndValidatePathSpec(JsonObject a, JsonNode? pathNode, string pathPrefix = "path")
     {
         if (pathNode is not JsonObject pathObj)
             throw PathError("BAD_ARGS",
-                "The path selector must be a JSON object.",
+                $"Invalid parameter '{pathPrefix}': expected object, got {DescribeJsonType(pathNode)}.",
                 "Pass path as { segments, target, completeness: \"complete\", snapshot_generation, ... }.",
                 null, "path_selector:validation", "path_not_object");
 
         var unknownKeys = pathObj.Select(kv => kv.Key).Where(k => !AllowedPathKeys.Contains(k)).ToList();
         if (unknownKeys.Count > 0)
             throw PathError("BAD_ARGS",
-                $"Unsupported keys in path selector: {string.Join(", ", unknownKeys)}.",
+                $"Unsupported keys in {pathPrefix} selector: {string.Join(", ", unknownKeys)}.",
                 "Allowed path keys are segments, target, completeness, snapshot_generation, collector_instance_id, window_hwnd, window_hwnd_dec, capture_id, max_depth, and max_nodes.",
                 null, "path_selector:validation", "unknown_path_keys",
                 new JsonObject { ["unknown_keys"] = new JsonArray(unknownKeys.Select(k => (JsonNode)k).ToArray()) });
@@ -310,9 +310,15 @@ public partial class Engine
                 "Specify a valid UIA ControlType in path.target.type (e.g. Button, ListItem, Edit).",
                 null, "path_selector:completeness", "missing_target_type");
 
-        if (!TryReadStringValue(targetObj["type"], out var targetTypeRaw) || !TryParseControlTypeStrict(targetTypeRaw, out var targetCt))
+        if (!TryReadStringValue(targetObj["type"], out var targetTypeRaw))
             throw PathError("BAD_ARGS",
-                $"path.target.type '{targetObj["type"]?.ToJsonString()}' is not a valid UIA ControlType.",
+                $"Invalid parameter '{pathPrefix}.target.type': expected string, got {DescribeJsonType(targetObj["type"])}.",
+                "Use a valid ControlType string such as Button, Edit, CheckBox, ListItem, TabItem, or Hyperlink.",
+                null, "path_selector:validation", "invalid_target_type");
+
+        if (!TryParseControlTypeStrict(targetTypeRaw, out var targetCt))
+            throw PathError("BAD_ARGS",
+                $"{pathPrefix}.target.type '{targetObj["type"]?.ToJsonString()}' is not a valid UIA ControlType.",
                 "Use a valid ControlType such as Button, Edit, CheckBox, ListItem, TabItem, or Hyperlink.",
                 null, "path_selector:validation", "invalid_target_type");
 
@@ -321,7 +327,7 @@ public partial class Engine
         {
             if (!TryReadStringValue(targetObj["name"], out targetName))
                 throw PathError("BAD_ARGS",
-                    "path.target.name must be a string or null.",
+                    $"Invalid parameter '{pathPrefix}.target.name': expected string, got {DescribeJsonType(targetObj["name"])}.",
                     "Pass an exact string in path.target.name, or omit it.",
                     null, "path_selector:validation", "invalid_target_name");
         }
@@ -332,9 +338,9 @@ public partial class Engine
         string? autoIdVal = null;
         string? aidVal = null;
         if (hasAutoId && !TryReadStringValue(targetObj["automation_id"], out autoIdVal))
-            throw PathError("BAD_ARGS", "path.target.automation_id must be a string or null.", "Pass a string or null for automation_id.", null, "path_selector:validation", "invalid_target_automation_id");
+            throw PathError("BAD_ARGS", $"Invalid parameter '{pathPrefix}.target.automation_id': expected string, got {DescribeJsonType(targetObj["automation_id"])}.", "Pass a string or null for automation_id.", null, "path_selector:validation", "invalid_target_automation_id");
         if (hasAid && !TryReadStringValue(targetObj["aid"], out aidVal))
-            throw PathError("BAD_ARGS", "path.target.aid must be a string or null.", "Pass a string or null for aid.", null, "path_selector:validation", "invalid_target_aid");
+            throw PathError("BAD_ARGS", $"Invalid parameter '{pathPrefix}.target.aid': expected string, got {DescribeJsonType(targetObj["aid"])}.", "Pass a string or null for aid.", null, "path_selector:validation", "invalid_target_aid");
         if (hasAutoId && hasAid && !string.Equals(autoIdVal, aidVal, StringComparison.Ordinal))
             throw PathError("BAD_ARGS", "Conflicting path.target.automation_id and path.target.aid values.", "Supply only automation_id (or matching values).", null, "path_selector:validation", "conflicting_target_aid");
         var chosenAid = autoIdVal ?? aidVal;
@@ -415,7 +421,7 @@ public partial class Engine
         {
             if (!TryReadStringValue(pathObj["capture_id"], out captureId) || string.IsNullOrWhiteSpace(captureId))
                 throw PathError("BAD_ARGS",
-                    "path.capture_id must be a non-empty string when provided.",
+                    $"Invalid parameter '{pathPrefix}.capture_id': expected non-empty string, got {DescribeJsonType(pathObj["capture_id"])}.",
                     "Pass capture.capture_id from app_snapshot or omit capture_id.",
                     null, "path_selector:validation", "invalid_capture_id");
         }
@@ -426,7 +432,7 @@ public partial class Engine
         {
             if (!TryParseStrictInt(pathObj["max_depth"], out maxDepth) || maxDepth < MinPathMaxDepth || maxDepth > MaxPathMaxDepth)
                 throw PathError("BAD_ARGS",
-                    $"path.max_depth must be an integer from {MinPathMaxDepth} through {MaxPathMaxDepth}.",
+                    $"Invalid parameter '{pathPrefix}.max_depth': expected integer in range {MinPathMaxDepth}..{MaxPathMaxDepth}, got {DescribeJsonType(pathObj["max_depth"])}.",
                     $"Set path.max_depth to an integer in {MinPathMaxDepth}..{MaxPathMaxDepth}.",
                     null, "path_selector:validation", "invalid_max_depth");
         }
@@ -436,7 +442,7 @@ public partial class Engine
         {
             if (!TryParseStrictInt(pathObj["max_nodes"], out maxNodes) || maxNodes < MinPathMaxNodes || maxNodes > MaxPathMaxNodes)
                 throw PathError("BAD_ARGS",
-                    $"path.max_nodes must be an integer from {MinPathMaxNodes} through {MaxPathMaxNodes}.",
+                    $"Invalid parameter '{pathPrefix}.max_nodes': expected integer in range {MinPathMaxNodes}..{MaxPathMaxNodes}, got {DescribeJsonType(pathObj["max_nodes"])}.",
                     $"Set path.max_nodes to an integer in {MinPathMaxNodes}..{MaxPathMaxNodes}.",
                     null, "path_selector:validation", "invalid_max_nodes");
         }
@@ -453,9 +459,9 @@ public partial class Engine
             requestedSegmentsJson);
     }
 
-    (AutomationElement El, ResolveMeta Meta) ResolvePathWithMeta(JsonObject a, JsonNode? pathNode)
+    (AutomationElement El, ResolveMeta Meta) ResolvePathWithMeta(JsonObject a, JsonNode? pathNode, string pathPrefix = "path")
     {
-        var spec = ParseAndValidatePathSpec(a, pathNode);
+        var spec = ParseAndValidatePathSpec(a, pathNode, pathPrefix);
 
         // Must be attached to a window
         var rootWin = Win();

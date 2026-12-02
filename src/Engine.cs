@@ -259,20 +259,26 @@ public partial class Engine : IDisposable
 
     public string Dispatch(string tool, JsonObject a) => DispatchWithMeta(tool, a).Text;
 
-    public ToolOutput DispatchWithMeta(string tool, JsonObject a) => tool switch
+    public ToolOutput DispatchWithMeta(string tool, JsonObject a)
     {
-        "app_attach" => new ToolOutput(Attach(a)),
-        "app_launch" => new ToolOutput(Launch(a)),
-        "app_warmup" => new ToolOutput(Warmup(a)),
-        "app_window" => new ToolOutput(Window(a)),
-        "app_cdp" => new ToolOutput(Cdp(a)),
-        "app_snapshot" => a["since"] is null ? SnapshotWithMeta(a) : SnapshotDeltaWithMeta(a),
-        "app_events" => EventsWithMeta(a),
-        "app_act" => ActWithMeta(a),
-        "app_wait" => new ToolOutput(Wait(a)),
-        "app_shot" => new ToolOutput(Shot(a)),
-        _ => throw new ToolError("UNKNOWN_TOOL", $"Tool '{tool}' is not registered.", "Call tools/list and use one of the tool names returned by the server.")
-    };
+        var injectInternal = Environment.GetEnvironmentVariable("ORCA_UIA_TEST_INJECT_INTERNAL_ERROR");
+        if (!string.IsNullOrEmpty(injectInternal) && (injectInternal == "1" || string.Equals(injectInternal, tool, StringComparison.Ordinal)))
+            throw new InvalidOperationException($"Injected internal fault for tool '{tool}'.");
+        return tool switch
+        {
+            "app_attach" => new ToolOutput(Attach(a)),
+            "app_launch" => new ToolOutput(Launch(a)),
+            "app_warmup" => new ToolOutput(Warmup(a)),
+            "app_window" => new ToolOutput(Window(a)),
+            "app_cdp" => new ToolOutput(Cdp(a)),
+            "app_snapshot" => OptionalString(a, "since") is null ? SnapshotWithMeta(a) : SnapshotDeltaWithMeta(a),
+            "app_events" => EventsWithMeta(a),
+            "app_act" => ActWithMeta(a),
+            "app_wait" => new ToolOutput(Wait(a)),
+            "app_shot" => new ToolOutput(Shot(a)),
+            _ => throw new ToolError("UNKNOWN_TOOL", $"Tool '{tool}' is not registered.", "Call tools/list and use one of the tool names returned by the server.")
+        };
+    }
 
     // ---------- attach / launch ----------
 
@@ -351,8 +357,11 @@ public partial class Engine : IDisposable
 
     string Attach(JsonObject a)
     {
-        var title = a["title_contains"]?.GetValue<string>();
-        var pid = a["pid"]?.GetValue<int>();
+        var title = OptionalNonEmptyFilter(a, "title_contains");
+        var pid = OptionalInt(a, "pid");
+        var fgPolicy = OptionalString(a, "foreground_policy");
+        bool preloadSampled = OptionalBoolOrDefault(a, "preload", true);
+        int preloadMsLimit = OptionalIntOrDefault(a, "preload_ms", 1500);
         if (title == null && pid == null) throw new ToolError("BAD_ARGS", "Neither title_contains nor pid was provided.", "Pass title_contains or pid; call app_window with action=\"list\" to inspect available windows.");
         win = FindWindow(pid, title) ?? throw new ToolError("WINDOW_NOT_FOUND", "No matching UIA top-level window was found.",
             "Call app_window with action=\"list\" to verify pid and title_contains. Note that app_window lists Win32 EnumWindows (including hidden windows; total count, up to 20 items), whereas app_attach only searches UIA desktop direct children (not filtered by IsWindowVisible), so the two lists can differ.");
@@ -361,15 +370,14 @@ public partial class Engine : IDisposable
         try { hw = new IntPtr(win.Properties.NativeWindowHandle.ValueOrDefault); } catch (Exception) { }
         // Attaching to a window someone else started: make it non-activating too, so UIA pattern
         // actions cannot pull the foreground away from whoever is typing.
-        if (a["foreground_policy"]?.GetValue<string>() != "allow")
+        if (fgPolicy != "allow")
         {
             NativeWin.MakeNonActivating(hw, out _);
         }
         // Subscribing to UIA events makes UiaClientsAreListening() true -> Chromium builds its tree.
         EnsureFocusWarmup();
         var sw = Stopwatch.StartNew();
-        bool preloadSampled = a["preload"]?.GetValue<bool>() ?? true;
-        int? nodes = preloadSampled ? Preload(a["preload_ms"]?.GetValue<int>() ?? 1500) : null;
+        int? nodes = preloadSampled ? Preload(preloadMsLimit) : null;
         long preloadMs = sw.ElapsedMilliseconds;
         int[]? rect = null;
         if (hw != IntPtr.Zero && NativeWin.GetWindowRect(hw, out var rc))
@@ -397,19 +405,25 @@ public partial class Engine : IDisposable
 
     string Launch(JsonObject a)
     {
-        var path = a["path"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "The required path argument is missing.", "Pass the executable's absolute path in path.");
-        var args = a["args"]?.GetValue<string>() ?? "";
+        var path = RequiredString(a, "path", "Pass the executable's absolute path in path.");
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ToolError("BAD_ARGS", "Invalid parameter 'path': expected non-empty executable path, got empty string.", "Pass the executable's absolute path in path.");
+        var args = OptionalStringOrDefault(a, "args", "");
         // For Electron/Chromium hosts you start yourself, this makes the AX tree eager.
         // Only Chromium-based hosts understand the flag; anything else treats it as a file
         // name (notepad opened a "file not found" dialog). Default: add it only for known
         // Chromium hosts, and let the caller force it on or off explicitly.
-        var force = a["force_accessibility"]?.GetValue<bool>() ?? LooksLikeChromium(path);
+        var force = OptionalBool(a, "force_accessibility") ?? LooksLikeChromium(path);
+        var title = OptionalNonEmptyFilter(a, "title_contains"); // needed when the launcher exits (e.g. code.cmd)
+        int timeoutMs = OptionalIntOrDefault(a, "timeout_ms", 30000);
+        bool keepForeground = OptionalString(a, "foreground_policy") == "allow";
+        bool preloadSampled = OptionalBoolOrDefault(a, "preload", true);
+        int preloadMsLimit = OptionalIntOrDefault(a, "preload_ms", 1500);
         if (force) args += " --force-renderer-accessibility";
         // Launch without activating: no restore-and-raise on the first window either.
         var fgBefore = NativeWin.GetForegroundWindow();
         var proc = NativeWin.StartWithoutActivating(path, args);
-        var title = a["title_contains"]?.GetValue<string>(); // needed when the launcher exits (e.g. code.cmd)
-        var deadline = DateTime.UtcNow.AddMilliseconds(a["timeout_ms"]?.GetValue<int>() ?? 30000);
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while (DateTime.UtcNow < deadline)
         {
             var w = FindWindow(title == null ? proc.Id : null, title);
@@ -430,15 +444,13 @@ public partial class Engine : IDisposable
                 // which is what used to make it flicker front/back on every step.
                 IntPtr hw = IntPtr.Zero;
                 try { hw = new IntPtr(w.Properties.NativeWindowHandle.ValueOrDefault); } catch (Exception) { }
-                bool keepForeground = a["foreground_policy"]?.GetValue<string>() == "allow";
                 bool noActivate = false;
                 if (!keepForeground)
                 {
                     noActivate = NativeWin.MakeNonActivating(hw, out _);
                     NativeWin.ForceForeground(fgBefore);
                 }
-                bool preloadSampled = a["preload"]?.GetValue<bool>() ?? true;
-                int? preloaded = preloadSampled ? Preload(a["preload_ms"]?.GetValue<int>() ?? 1500) : null;
+                int? preloaded = preloadSampled ? Preload(preloadMsLimit) : null;
                 // The app's first window can still activate during its own startup; one more
                 // hand-back, and only if the foreground really moved.
                 if (!keepForeground) NativeWin.ForceForeground(fgBefore);
@@ -479,11 +491,18 @@ public partial class Engine : IDisposable
     // Requires the app to have been started with --remote-debugging-port=<port>.
     string Cdp(JsonObject a)
     {
-        var action = a["action"]?.GetValue<string>() ?? "targets";
-        var port = a["port"]?.GetValue<int>() ?? 9222;
+        var action = OptionalStringOrDefault(a, "action", "targets");
+        var port = OptionalIntOrDefault(a, "port", 9222);
         var root = "http://127.0.0.1:" + port;
-        var timeoutMs = a["timeout_ms"]?.GetValue<int>() ?? 15000;
-        var sel = a["selector"]?.GetValue<string>() ?? "[contenteditable=\"true\"]";
+        var rawTimeoutMs = OptionalInt(a, "timeout_ms");
+        var timeoutMs = rawTimeoutMs ?? 15000;
+        var sel = OptionalStringOrDefault(a, "selector", "[contenteditable=\"true\"]");
+        var urlFilter = OptionalNonEmptyFilter(a, "url_contains");
+        var titleFilter = OptionalNonEmptyFilter(a, "title_contains");
+        var exprArg = OptionalString(a, "expression");
+        var textArg = OptionalString(a, "text");
+        var clearFirst = OptionalBoolOrDefault(a, "clear_first", false);
+        var keyArg = OptionalStringOrDefault(a, "key", "Enter");
         var selJs = JsonSerializer.Serialize(sel);
 
         string listText;
@@ -500,8 +519,6 @@ public partial class Engine : IDisposable
 
         var pages = (JsonNode.Parse(listText) as JsonArray)?.OfType<JsonObject>()
             .Where(t => (string?)t["type"] == "page").ToList() ?? new List<JsonObject>();
-        var urlFilter = a["url_contains"]?.GetValue<string>();
-        var titleFilter = a["title_contains"]?.GetValue<string>();
         JsonObject pick = null;
         foreach (var t in pages)
         {
@@ -593,17 +610,17 @@ public partial class Engine : IDisposable
             }
             case "eval":
             {
-                var expr = a["expression"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "The required expression argument is missing.", "Pass a JavaScript expression in expression for app_cdp action=\"eval\".");
+                var expr = exprArg ?? throw new ToolError("BAD_ARGS", "The required expression argument is missing.", "Pass a JavaScript expression in expression for app_cdp action=\"eval\".");
                 return Json(new { ok = true, value = JsEval(expr) });
             }
             case "insert_text":
             case "type":
             {
-                var text = a["text"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "The required text argument is missing.", "Pass the text to insert in text.");
+                var text = textArg ?? throw new ToolError("BAD_ARGS", "The required text argument is missing.", "Pass the text to insert in text.");
                 if (FocusEditor() == "NOTFOUND" && text.Length > 0)
                     throw new ToolError("CDP_NO_EDITOR", "no element matched " + sel,
                         "pass selector, e.g. [contenteditable=\"true\"] or textarea");
-                if (a["clear_first"]?.GetValue<bool>() ?? false)
+                if (clearFirst)
                 {
                     SelectAll();
                     SendKey("Backspace", "Backspace", 8);
@@ -629,7 +646,7 @@ public partial class Engine : IDisposable
             case "wait_for":
             {
                 // Poll a selector instead of sleeping a fixed time after a click.
-                var waitMs = a["timeout_ms"]?.GetValue<int>() ?? 10000;
+                var waitMs = rawTimeoutMs ?? 10000;
                 var sw = Stopwatch.StartNew();
                 while (sw.ElapsedMilliseconds < waitMs)
                 {
@@ -643,7 +660,7 @@ public partial class Engine : IDisposable
             }
             case "key":
             {
-                var key = a["key"]?.GetValue<string>() ?? "Enter";
+                var key = keyArg;
                 string code;
                 int vk;
                 switch (key)
@@ -682,10 +699,14 @@ public partial class Engine : IDisposable
 
     string Window(JsonObject a)
     {
-        var action = a["action"]?.GetValue<string>() ?? "list";
-        var pid = a["pid"]?.GetValue<int>();
-        var title = a["title_contains"]?.GetValue<string>();
-        var cls = a["class_contains"]?.GetValue<string>();
+        var action = OptionalStringOrDefault(a, "action", "list");
+        if (action is not ("list" or "show" or "hide" or "focus"))
+            throw new ToolError("BAD_ARGS", "The requested app_window action is not supported.", "Set action to \"list\", \"show\", \"hide\", or \"focus\".");
+        var pid = OptionalInt(a, "pid");
+        var title = OptionalNonEmptyFilter(a, "title_contains");
+        var cls = OptionalNonEmptyFilter(a, "class_contains");
+        var fgPolicy = OptionalString(a, "foreground_policy");
+        int settleMs = OptionalIntOrDefault(a, "settle_ms", 400);
         var all = new List<WinInfo>();
         NativeWin.EnumWindows((h, _) =>
         {
@@ -735,7 +756,7 @@ public partial class Engine : IDisposable
         // explicit foreground_policy:"allow" gets the old restore-and-raise behaviour.
         if (action == "show")
         {
-            if (a["foreground_policy"]?.GetValue<string>() == "allow")
+            if (fgPolicy == "allow")
             {
                 NativeWin.ShowWindow(best.H, 9 /* SW_RESTORE */);
                 NativeWin.SetForegroundWindow(best.H);
@@ -754,7 +775,7 @@ public partial class Engine : IDisposable
         }
         else throw new ToolError("BAD_ARGS", "The requested app_window action is not supported.", "Set action to \"list\", \"show\", \"hide\", or \"focus\".");
 
-        Thread.Sleep(a["settle_ms"]?.GetValue<int>() ?? 400);
+        Thread.Sleep(settleMs);
         NativeWin.GetWindowRect(best.H, out var after);
         return Json(new
         {
@@ -778,10 +799,11 @@ public partial class Engine : IDisposable
     // DWM/composited surfaces), fall back to copying the screen region.
     string Shot(JsonObject a)
     {
-        var path = a["path"]?.GetValue<string>()
-            ?? throw new ToolError("BAD_ARGS", "The required path argument is missing.", "Pass an absolute .png output path in path, for example C:/tmp/window.png.");
-        var pid = a["pid"]?.GetValue<int>();
-        var title = a["title_contains"]?.GetValue<string>();
+        var path = RequiredString(a, "path", "Pass an absolute .png output path in path, for example C:/tmp/window.png.");
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ToolError("BAD_ARGS", "Invalid parameter 'path': expected non-empty file path, got empty string.", "Pass an absolute .png output path in path, for example C:/tmp/window.png.");
+        var pid = OptionalInt(a, "pid");
+        var title = OptionalNonEmptyFilter(a, "title_contains");
         var all = new List<WinInfo>();
         NativeWin.EnumWindows((h, _) =>
         {
@@ -848,8 +870,8 @@ public partial class Engine : IDisposable
 
     string Warmup(JsonObject a)
     {
-        int minNodes = a["min_nodes"]?.GetValue<int>() ?? 200;
-        int timeout = a["timeout_ms"]?.GetValue<int>() ?? 25000;
+        int minNodes = OptionalIntOrDefault(a, "min_nodes", 200);
+        int timeout = OptionalIntOrDefault(a, "timeout_ms", 25000);
         var sw = Stopwatch.StartNew();
         int cold = CountNodes(), prev = cold, cur = cold, stableRuns = 0;
         while (sw.ElapsedMilliseconds < timeout)
@@ -970,13 +992,13 @@ public partial class Engine : IDisposable
 
     ToolOutput SnapshotWithMeta(JsonObject a)
     {
-        bool interactiveOnly = a["interactive_only"]?.GetValue<bool>() ?? true;
-        int maxNodes = a["max_nodes"]?.GetValue<int>() ?? 600;
-        bool breadthFirst = a["breadth_first"]?.GetValue<bool>() ?? false;
-        bool skipZeroRect = a["skip_zero_rect"]?.GetValue<bool>() ?? false;
+        bool interactiveOnly = OptionalBoolOrDefault(a, "interactive_only", true);
+        int maxNodes = OptionalIntOrDefault(a, "max_nodes", 600);
+        bool breadthFirst = OptionalBoolOrDefault(a, "breadth_first", false);
+        bool skipZeroRect = OptionalBoolOrDefault(a, "skip_zero_rect", false);
         bool includeAncestry = ParseOptionalBoolArg(a, "include_ancestry", false);
-        string format = (a["format"]?.GetValue<string>() ?? "text").Trim().ToLowerInvariant();
-        bool includeMeta = a["include_meta"]?.GetValue<bool>() ?? false;
+        string format = OptionalStringOrDefault(a, "format", "text").Trim().ToLowerInvariant();
+        bool includeMeta = OptionalBoolOrDefault(a, "include_meta", false);
 
         int ancestryMaxDepth = DefaultAncestryMaxDepth;
         int ancestryMaxBytes = DefaultAncestryMaxBytes;
@@ -986,6 +1008,11 @@ public partial class Engine : IDisposable
                 DefaultAncestryMaxDepth, MinAncestryMaxDepth, MaxAncestryMaxDepth);
             ancestryMaxBytes = ResolveAncestryBudgetParam(a, "ancestry_max_bytes", "ORCA_UIA_ANCESTRY_MAX_BYTES",
                 DefaultAncestryMaxBytes, MinAncestryMaxBytes, MaxAncestryMaxBytes);
+        }
+        else
+        {
+            _ = OptionalInt(a, "ancestry_max_depth");
+            _ = OptionalInt(a, "ancestry_max_bytes");
         }
 
         var rootWin = Win();
@@ -1457,7 +1484,7 @@ public partial class Engine : IDisposable
         return true;
     }
 
-    (string BaseId, string QualifiedId, string Qualification) ValidateAndParseId(JsonObject a, JsonObject sel, string rawId)
+    (string BaseId, string QualifiedId, string Qualification) ValidateAndParseId(JsonObject a, JsonObject sel, string rawId, string? prefix = null, string? selPrefix = null)
     {
         long currentGen;
         long currentHw;
@@ -1519,8 +1546,8 @@ public partial class Engine : IDisposable
         }
 
         // Bare eN without generation/instance qualification
-        bool requireGen = (sel["require_generation"]?.GetValue<bool>() ?? false)
-            || (a["require_generation"]?.GetValue<bool>() ?? false)
+        bool requireGen = OptionalBoolOrDefault(sel, "require_generation", false, selPrefix)
+            || OptionalBoolOrDefault(a, "require_generation", false, prefix)
             || RejectBareIdByDefault;
         if (requireGen)
             throw ResolutionError("STALE_ID", $"Bare element ID '{rawId}' without snapshot generation is rejected.", "Call app_snapshot and pass the qualified_id or generation from the latest snapshot.", null, "id_generation_validation");
@@ -1528,9 +1555,9 @@ public partial class Engine : IDisposable
         return (baseId, $"{baseId}@g{currentGen}:{collectorInstanceId}", "bare_compat");
     }
 
-    (AutomationElement El, ResolveMeta Meta) ResolveWithMeta(JsonObject a, JsonObject sel, string rawId)
+    (AutomationElement El, ResolveMeta Meta) ResolveWithMeta(JsonObject a, JsonObject sel, string rawId, string? prefix = null, string? selPrefix = null)
     {
-        var (baseId, qualifiedId, qualification) = ValidateAndParseId(a, sel, rawId);
+        var (baseId, qualifiedId, qualification) = ValidateAndParseId(a, sel, rawId, prefix, selPrefix);
         if (!recipes.TryGetValue(baseId, out var r))
             throw ResolutionError("UNKNOWN_ID", $"ID {baseId} is not in the current snapshot.", "Call app_snapshot again and use an ID from its latest output.", 0, "snapshot_id");
 
@@ -1741,24 +1768,30 @@ public partial class Engine : IDisposable
             throw new ToolError("BAD_ARGS",
                 "include_ancestry is not supported by app_act or app_act changes.",
                 "Call full app_snapshot with include_ancestry=true to collect window-rooted ancestry evidence.");
-        if (a["steps"] is JsonArray steps && steps.Count > 0) return RunStepsWithMeta(steps, a);
-        var action = a["action"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "The required action argument is missing.", "Pass one of the supported app_act actions: click, invoke, set_value, type, press, or toggle.");
-        var text = a["text"]?.GetValue<string>();
-        var input = a["input"]?.GetValue<string>() ?? "pattern";
+        if (OptionalArray(a, "steps") is JsonArray steps && steps.Count > 0) return RunStepsWithMeta(steps, a);
+        var action = RequiredString(a, "action", "Pass one of the supported app_act actions: click, invoke, set_value, type, press, or toggle.");
+        var text = OptionalString(a, "text");
+        var input = OptionalStringOrDefault(a, "input", "pattern");
+        var unit = OptionalString(a, "unit");
+        bool reportChanges = OptionalBoolOrDefault(a, "changes", false);
+        _ = OptionalBoolOrDefault(a, "stop_on_error", true);
+        var fgPolicy = OptionalString(a, "foreground_policy");
+        _ = OptionalIntOrDefault(a, "idle_ms", 3000);
+        int settleMs = OptionalIntOrDefault(a, "settle_ms", 150);
         var (el, resolveMeta) = ResolveTargetWithMeta(a);
         var resolved = CaptureResolvedInfo(el, resolveMeta);
-        var before = (a["changes"]?.GetValue<bool>() ?? false) ? SnapshotNames() : null;
+        var before = reportChanges ? SnapshotNames() : null;
         var sw = Stopwatch.StartNew();
 
         // A pattern action on a UWP/native window can still activate it; give the foreground back
         // afterwards so the person who was typing keeps it (unless policy says otherwise).
-        bool giveBack = (a["foreground_policy"]?.GetValue<string>() ?? "forbid") != "allow";
+        bool giveBack = (fgPolicy ?? "forbid") != "allow";
         var fgWas = giveBack ? NativeWin.GetForegroundWindow() : IntPtr.Zero;
         var extra = new JsonObject();
         string used;
         try
         {
-            used = RunAction(el, action, text, input, a, a["unit"]?.GetValue<string>(), extra);
+            used = RunAction(el, action, text, input, a, unit, extra);
         }
         catch (ToolError te)
         {
@@ -1775,7 +1808,7 @@ public partial class Engine : IDisposable
             throw new ToolError(te.Code, te.Message, te.Hint, errDetails);
         }
 
-        Thread.Sleep(a["settle_ms"]?.GetValue<int>() ?? 150);
+        Thread.Sleep(settleMs);
         if (giveBack) NativeWin.ForceForeground(fgWas);
         var st = StateOfEl(el);
         var outcomes = BuildOutcomes(action, true, extra);
@@ -1813,7 +1846,7 @@ public partial class Engine : IDisposable
                 ["action"] = action,
                 ["input"] = input,
                 ["changes"] = true,
-                ["settle_ms"] = a["settle_ms"]?.GetValue<int>() ?? 150,
+                ["settle_ms"] = settleMs,
                 ["cap"] = 4000,
                 ["diff_max"] = 12
             };
@@ -1859,26 +1892,32 @@ public partial class Engine : IDisposable
     // front and still re-resolve against whatever the UI looks like at that moment.
     AutomationElement ResolveTarget(JsonObject a) => ResolveTargetWithMeta(a).El;
 
-    (AutomationElement El, ResolveMeta Meta) ResolveTargetWithMeta(JsonObject a)
+    (AutomationElement El, ResolveMeta Meta) ResolveTargetWithMeta(JsonObject a, string? prefix = null)
     {
-        var targetObj = a["target"] as JsonObject;
+        var targetObj = OptionalObject(a, "target", prefix);
         bool topHasPath = a.ContainsKey("path");
         bool targetHasPath = targetObj != null && targetObj.ContainsKey("path");
         if (topHasPath || targetHasPath)
         {
             ValidateNoPathMixing(a, targetObj, topHasPath, targetHasPath);
             var pathNode = topHasPath ? a["path"] : targetObj!["path"];
-            return ResolvePathWithMeta(a, pathNode);
+            var pathPrefix = topHasPath
+                ? FormatFieldPath(prefix, "path")
+                : FormatFieldPath(FormatFieldPath(prefix, "target"), "path");
+            return ResolvePathWithMeta(a, pathNode, pathPrefix);
         }
         var sel = targetObj ?? a;
-        var id = a["id"]?.GetValue<string>() ?? sel["id"]?.GetValue<string>();
-        if (!string.IsNullOrWhiteSpace(id)) return ResolveWithMeta(a, sel, id);
-        var type = sel["type"]?.GetValue<string>();
-        var name = sel["name"]?.GetValue<string>();
-        var contains = sel["name_contains"]?.GetValue<string>();
-        var aid = sel["aid"]?.GetValue<string>() ?? sel["automation_id"]?.GetValue<string>();
-        var anchor = sel["anchor"]?.GetValue<string>();
-        int index = sel["index"]?.GetValue<int>() ?? -1;
+        var selPrefix = targetObj != null ? FormatFieldPath(prefix, "target") : prefix;
+        var id = OptionalString(a, "id", prefix) ?? (targetObj != null ? OptionalString(targetObj, "id", selPrefix) : null);
+        if (!string.IsNullOrWhiteSpace(id)) return ResolveWithMeta(a, sel, id, prefix, selPrefix);
+        var type = OptionalString(sel, "type", selPrefix);
+        var name = OptionalString(sel, "name", selPrefix);
+        var contains = OptionalNonEmptyFilter(sel, "name_contains", selPrefix);
+        var aid = OptionalString(sel, "aid", selPrefix);
+        var autoId = OptionalString(sel, "automation_id", selPrefix);
+        aid ??= autoId;
+        var anchor = OptionalString(sel, "anchor", selPrefix);
+        int index = OptionalInt(sel, "index", selPrefix) ?? -1;
         if (type == null && name == null && contains == null && aid == null)
             throw ResolutionError("BAD_ARGS", "No element ID, structured path, or live selector was provided.",
                 "Pass id from the latest app_snapshot, path from app_snapshot(include_ancestry=true), or target with type, name, name_contains, or aid.", null, "live_selector");
@@ -2071,13 +2110,13 @@ public partial class Engine : IDisposable
     // A physical click or keystroke takes the pointer and keyboard away from whoever is using
     // the machine. UIA patterns do not, so they never come through here; physical input has to
     // be opted into per call. Default is forbid: failing closed beats stealing the cursor.
-    static void AssertForegroundAllowed(JsonObject? a, string op)
+    static void AssertForegroundAllowed(JsonObject? a, string op, string? prefix = null)
     {
-        var policy = a?["foreground_policy"]?.GetValue<string>() ?? "forbid";
+        var policy = a is null ? "forbid" : OptionalStringOrDefault(a, "foreground_policy", "forbid", prefix);
         if (policy == "allow") return;
         if (policy == "allow_on_idle")
         {
-            int need = a?["idle_ms"]?.GetValue<int>() ?? 3000;
+            int need = a is null ? 3000 : OptionalIntOrDefault(a, "idle_ms", 3000, prefix);
             uint idle = NativeWin.GetIdleMs();
             if (idle >= (uint)need) return;
             throw new ToolError("USER_ACTIVE", $"{op} needs an idle machine: only {idle} ms since the last input, {need} ms required",
@@ -2561,9 +2600,13 @@ public partial class Engine : IDisposable
 
     ToolOutput RunStepsWithMeta(JsonArray steps, JsonObject a)
     {
-        int settleDefault = a["settle_ms"]?.GetValue<int>() ?? 150;
-        bool reportChanges = a["changes"]?.GetValue<bool>() ?? true;
-        bool stopOnError = a["stop_on_error"]?.GetValue<bool>() ?? true;
+        int settleDefault = OptionalIntOrDefault(a, "settle_ms", 150);
+        bool reportChanges = OptionalBoolOrDefault(a, "changes", true);
+        bool stopOnError = OptionalBoolOrDefault(a, "stop_on_error", true);
+        var defaultInput = OptionalStringOrDefault(a, "input", "pattern");
+        var defaultUnit = OptionalString(a, "unit");
+        _ = OptionalString(a, "foreground_policy");
+        _ = OptionalIntOrDefault(a, "idle_ms", 3000);
         var sb = new StringBuilder();
         var stepsOut = new JsonArray();
         var all = Stopwatch.StartNew();
@@ -2571,13 +2614,18 @@ public partial class Engine : IDisposable
         foreach (var node in steps)
         {
             done++;
-            var st = node as JsonObject ?? new JsonObject();
-            var action = st["action"]?.GetValue<string>() ?? "";
+            string stepPrefix = $"steps[{done - 1}]";
+            string action = "";
             var sw = Stopwatch.StartNew();
             JsonObject? resolved = null;
             var stepExtra = new JsonObject();
             try
             {
+                if (node is not JsonObject st)
+                    throw new ToolError("BAD_ARGS",
+                        $"Invalid parameter '{stepPrefix}': expected object, got {DescribeJsonType(node)}.",
+                        "Each entry in steps[] must be a JSON object with an action field.");
+                action = RequiredString(st, "action", $"Pass an action name in {stepPrefix}.action.", stepPrefix);
                 if (action == "wait")
                 {
                     var waitLine = new JsonObject
@@ -2585,7 +2633,7 @@ public partial class Engine : IDisposable
                         ["i"] = done,
                         ["action"] = "wait",
                         ["ok"] = true,
-                        ["result"] = JsonNode.Parse(Wait(st)),
+                        ["result"] = JsonNode.Parse(Wait(st, stepPrefix)),
                         ["elapsed_ms"] = sw.ElapsedMilliseconds
                     };
                     sb.Append(waitLine.ToJsonString()).Append('\n');
@@ -2593,19 +2641,21 @@ public partial class Engine : IDisposable
                     ok++;
                     continue;
                 }
-                var text = st["text"]?.GetValue<string>();
-                var input = st["input"]?.GetValue<string>() ?? a["input"]?.GetValue<string>() ?? "pattern";
-                var (el, resolveMeta) = ResolveTargetWithMeta(st);
+                var text = OptionalString(st, "text", stepPrefix);
+                var input = OptionalString(st, "input", stepPrefix) ?? defaultInput;
+                var stepUnit = OptionalString(st, "unit", stepPrefix) ?? defaultUnit;
+                var stepFgPolicy = OptionalString(st, "foreground_policy", stepPrefix);
+                _ = OptionalInt(st, "idle_ms", stepPrefix);
+                int stepSettle = OptionalInt(st, "settle_ms", stepPrefix) ?? settleDefault;
+                var (el, resolveMeta) = ResolveTargetWithMeta(st, stepPrefix);
                 resolved = CaptureResolvedInfo(el, resolveMeta);
                 var target = DescribeTarget(el);
                 var before = reportChanges ? SnapshotNames() : null;
                 // foreground_policy may be set per step or once for the whole call.
-                var pol = st["foreground_policy"] != null ? st : a;
-                bool giveBack = (pol["foreground_policy"]?.GetValue<string>() ?? "forbid") != "allow";
+                var pol = stepFgPolicy != null ? st : a;
+                bool giveBack = (stepFgPolicy ?? OptionalString(a, "foreground_policy") ?? "forbid") != "allow";
                 var fgWas = giveBack ? NativeWin.GetForegroundWindow() : IntPtr.Zero;
-                int stepSettle = st["settle_ms"]?.GetValue<int>() ?? settleDefault;
-                var used = RunAction(el, action, text, input, pol,
-                    st["unit"]?.GetValue<string>() ?? a["unit"]?.GetValue<string>(), stepExtra);
+                var used = RunAction(el, action, text, input, pol, stepUnit, stepExtra);
                 Thread.Sleep(stepSettle);
                 if (giveBack) NativeWin.ForceForeground(fgWas);
                 var state = StateOfEl(el);
@@ -2781,18 +2831,18 @@ public partial class Engine : IDisposable
 
     // ---------- wait ----------
 
-    string Wait(JsonObject a)
+    string Wait(JsonObject a, string? prefix = null)
     {
-        var name = a["name_contains"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "The required name_contains argument is missing.", "Pass the window-name substring to wait for in name_contains.");
-        var state = a["state"]?.GetValue<string>() ?? "appear";
+        var name = RequiredNonEmptyFilter(a, "name_contains", "Pass the window-name substring to wait for in name_contains.", prefix);
+        var state = OptionalStringOrDefault(a, "state", "appear", prefix);
         // The contract defines exactly two states. Anything else used to fall through to the
         // `(state == "appear") == present` comparison and silently behave like "gone": a typo
         // (state:"enabled") waited for a still-present element and timed out, and the same typo
         // returned ok at once for an element that was never there.
         if (state != "appear" && state != "gone")
-            throw new ToolError("BAD_ARGS", $"Unsupported app_wait state '{state}'.",
+            throw new ToolError("BAD_ARGS", $"Unsupported {FormatFieldPath(prefix, "state")} '{state}'.",
                 "Set state to appear or gone. Only those two are defined; to wait until an element becomes enabled, poll app_snapshot and read that node's enabled field.");
-        int timeout = a["timeout_ms"]?.GetValue<int>() ?? 5000;
+        int timeout = OptionalIntOrDefault(a, "timeout_ms", 5000, prefix);
         var sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < timeout)
         {

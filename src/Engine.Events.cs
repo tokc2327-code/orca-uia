@@ -160,7 +160,8 @@ public partial class Engine
                 "include_ancestry is not supported by app_events.",
                 "Call full app_snapshot with include_ancestry=true to collect window-rooted ancestry evidence.");
         EventsTick();
-        return args["action"]?.GetValue<string>() switch
+        var action = RequiredString(args, "action", "Set action to subscribe, poll, unsubscribe, or status.");
+        return action switch
         {
             "subscribe" => new ToolOutput(Subscribe(args)),
             "poll" => PollEventsWithMeta(args, false),
@@ -172,10 +173,34 @@ public partial class Engine
 
     string Subscribe(JsonObject args)
     {
-        if (watches.Count >= 4) throw new ToolError("EVENTS_BUSY", "The active subscription limit of four has been reached.", "Call app_events action=\"unsubscribe\" with an existing subscription_id, or wait for a lease to expire.");
-        var requested = args["kinds"] is JsonArray arr ? arr.Select(v => v?.GetValue<string>() ?? "").ToArray() : DefaultEventKinds;
+        string[] requested;
+        if (OptionalArray(args, "kinds") is JsonArray arr)
+        {
+            requested = new string[arr.Count];
+            for (int i = 0; i < arr.Count; i++)
+            {
+                var item = arr[i];
+                if (item is JsonValue jv && jv.GetValueKind() == JsonValueKind.String && jv.TryGetValue<string>(out var kindStr))
+                    requested[i] = kindStr;
+                else
+                    throw WrongTypeError($"kinds[{i}]", "string", item, "Pass event kind strings such as structure, property, appear, gone, focus, or window_opened.");
+            }
+        }
+        else
+        {
+            requested = DefaultEventKinds;
+        }
         if (requested.Length == 0 || requested.Any(kind => !EventKinds.Contains(kind)))
             throw new ToolError("BAD_ARGS", "The kinds list is empty or contains an unsupported event kind.", "Pass one or more of structure, property, appear, gone, focus, or window_opened in kinds.");
+
+        var filter = OptionalObject(args, "window");
+        int? pid = filter is not null ? OptionalInt(filter, "pid", "window") : null;
+        string? title = filter is not null ? OptionalNonEmptyFilter(filter, "title_contains", "window") : null;
+
+        var debounce = Bounded(args, "debounce_ms", 80, 0, 1000);
+        int lease = Bounded(args, "lease_s", 60, 1, 900);
+
+        if (watches.Count >= 4) throw new ToolError("EVENTS_BUSY", "The active subscription limit of four has been reached.", "Call app_events action=\"unsubscribe\" with an existing subscription_id, or wait for a lease to expire.");
 
         var kindsSet = new HashSet<string>(requested);
         bool hasDesktop = kindsSet.Contains("window_opened");
@@ -188,10 +213,6 @@ public partial class Engine
                 "No attached window identity is available for window_opened.",
                 "Call app_attach on the target process before subscribing to window_opened.");
         }
-
-        var filter = args["window"] as JsonObject;
-        int? pid = filter?["pid"]?.GetValue<int>();
-        string? title = filter?["title_contains"]?.GetValue<string>();
 
         AutomationElement? root = null;
         WatchedWindow watchWindow;
@@ -236,8 +257,6 @@ public partial class Engine
             watchWindow = new WatchedWindow(rootPid, root.Properties.Name.ValueOrDefault, handle.ToInt64());
         }
 
-        var debounce = Bounded(args, "debounce_ms", 80, 0, 1000);
-        int lease = Bounded(args, "lease_s", 60, 1, 900);
         var watch = new Watch
         {
             Id = Guid.NewGuid().ToString("N"),
@@ -300,7 +319,7 @@ public partial class Engine
 
     static int Bounded(JsonObject args, string key, int fallback, int low, int high)
     {
-        var num = args[key]?.GetValue<int>() ?? fallback;
+        var num = OptionalIntOrDefault(args, key, fallback);
         if (num < low || num > high) throw new ToolError("BAD_ARGS", $"The {key} value {num} is outside the allowed range {low}..{high}.", $"Set {key} to an integer from {low} through {high}.");
         return num;
     }
@@ -454,7 +473,7 @@ public partial class Engine
 
     string Unsubscribe(JsonObject args)
     {
-        var watch = GetWatch(args["subscription_id"]?.GetValue<string>() ?? "");
+        var watch = GetWatch(OptionalString(args, "subscription_id") ?? "");
         var count = watch.Unregister.Count;
         watches.Remove(watch.Id);
         stoppedWatches[watch.Id] = "EVENTS_UNSUBSCRIBED";
@@ -467,7 +486,7 @@ public partial class Engine
 
     string EventStatus(JsonObject args)
     {
-        if (args["subscription_id"]?.GetValue<string>() is string id)
+        if (OptionalString(args, "subscription_id") is string id)
             return Json(StatusOf(GetWatch(id)));
         return Json(new { active_subscriptions = watches.Count,
             registered_handlers = watches.Values.Sum(w => w.Unregister.Count) + desktopWatcher.RegisteredHandlers,
@@ -487,8 +506,10 @@ public partial class Engine
 
     ToolOutput PollEventsWithMeta(JsonObject args, bool delta)
     {
-        var cursor = args["since"]?.GetValue<string>();
-        string? id = args["subscription_id"]?.GetValue<string>();
+        var cursor = OptionalString(args, "since");
+        string? id = OptionalString(args, "subscription_id");
+        int limit = Bounded(args, "limit", 64, 1, 256);
+        int maxBytes = Bounded(args, "max_bytes", 16384, 512, 262144);
         long seq = 0;
         if (cursor is not null)
         {
@@ -501,8 +522,6 @@ public partial class Engine
         if (seq > watch.Seq) throw new ToolError("EVENTS_BAD_CURSOR", "The cursor sequence is ahead of the event journal.", "Use a cursor returned by this subscription's latest poll response.");
         if (seq < watch.Evicted || watch.RawDropped > 0)
             throw new ToolError("EVENTS_CURSOR_STALE", "Events were lost before the cursor could be read.", "Call app_snapshot to refresh the UI state, then create a new app_events subscription.");
-        int limit = Bounded(args, "limit", 64, 1, 256);
-        int maxBytes = Bounded(args, "max_bytes", 16384, 512, 262144);
 
         var capParams = new JsonObject
         {
