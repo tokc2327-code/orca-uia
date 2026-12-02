@@ -217,11 +217,15 @@ public partial class Engine
 
         var unknownKeys = pathObj.Select(kv => kv.Key).Where(k => !AllowedPathKeys.Contains(k)).ToList();
         if (unknownKeys.Count > 0)
+        {
+            var unknownPaths = unknownKeys.Select(k => FormatFieldPath(pathPrefix, k)).ToList();
+            var allowedList = string.Join(", ", AllowedPathKeys.OrderBy(k => k, StringComparer.Ordinal));
             throw PathError("BAD_ARGS",
-                $"Unsupported keys in {pathPrefix} selector: {string.Join(", ", unknownKeys)}.",
-                "Allowed path keys are segments, target, completeness, snapshot_generation, collector_instance_id, window_hwnd, window_hwnd_dec, capture_id, max_depth, and max_nodes.",
+                $"Unknown parameter(s) in {pathPrefix}: {string.Join(", ", unknownPaths)}. Allowed keys for {pathPrefix}: {allowedList}.",
+                $"Remove unsupported keys ({string.Join(", ", unknownPaths)}) and use only allowed {pathPrefix} keys: {allowedList}.",
                 null, "path_selector:validation", "unknown_path_keys",
                 new JsonObject { ["unknown_keys"] = new JsonArray(unknownKeys.Select(k => (JsonNode)k).ToArray()) });
+        }
 
         // Completeness MUST be explicitly "complete"
         if (!pathObj.ContainsKey("completeness") || pathObj["completeness"] is null)
@@ -296,13 +300,18 @@ public partial class Engine
                 "Pass path.target with at least { type: \"<ControlType>\" } and optional name / automation_id.",
                 null, "path_selector:completeness", "missing_target");
 
+        var pathTargetPrefix = FormatFieldPath(pathPrefix, "target");
         var unknownTargetKeys = targetObj.Select(kv => kv.Key).Where(k => !AllowedPathTargetKeys.Contains(k)).ToList();
         if (unknownTargetKeys.Count > 0)
+        {
+            var unknownPaths = unknownTargetKeys.Select(k => FormatFieldPath(pathTargetPrefix, k)).ToList();
+            var allowedList = string.Join(", ", AllowedPathTargetKeys.OrderBy(k => k, StringComparer.Ordinal));
             throw PathError("BAD_ARGS",
-                $"Unsupported keys in path.target: {string.Join(", ", unknownTargetKeys)}.",
-                "Allowed path.target keys are type, name, and automation_id (or aid).",
+                $"Unknown parameter(s) in {pathTargetPrefix}: {string.Join(", ", unknownPaths)}. Allowed keys for {pathTargetPrefix}: {allowedList}.",
+                $"Remove unsupported keys ({string.Join(", ", unknownPaths)}) and use only allowed {pathTargetPrefix} keys: {allowedList}.",
                 null, "path_selector:validation", "unknown_target_keys",
                 new JsonObject { ["unknown_keys"] = new JsonArray(unknownTargetKeys.Select(k => (JsonNode)k).ToArray()) });
+        }
 
         if (!targetObj.ContainsKey("type") || targetObj["type"] is null)
             throw PathError("PATH_INCOMPLETE",

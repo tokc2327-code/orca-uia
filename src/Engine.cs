@@ -248,6 +248,75 @@ public partial class Engine : IDisposable
         ControlType.ListItem, ControlType.TreeItem, ControlType.Slider, ControlType.SplitButton
     };
 
+    static readonly HashSet<string> AllowedLaunchKeys = new(StringComparer.Ordinal)
+    {
+        "path", "args", "title_contains", "force_accessibility", "preload", "preload_ms", "timeout_ms", "foreground_policy"
+    };
+
+    static readonly HashSet<string> AllowedAttachKeys = new(StringComparer.Ordinal)
+    {
+        "title_contains", "pid", "preload", "preload_ms", "foreground_policy"
+    };
+
+    static readonly HashSet<string> AllowedWarmupKeys = new(StringComparer.Ordinal)
+    {
+        "min_nodes", "timeout_ms"
+    };
+
+    static readonly HashSet<string> AllowedWindowKeys = new(StringComparer.Ordinal)
+    {
+        "action", "pid", "title_contains", "class_contains", "foreground_policy", "idle_ms", "settle_ms"
+    };
+
+    static readonly HashSet<string> AllowedCdpKeys = new(StringComparer.Ordinal)
+    {
+        "action", "port", "text", "selector", "expression", "key", "clear_first", "url_contains", "title_contains", "timeout_ms"
+    };
+
+    static readonly HashSet<string> AllowedSnapshotFullKeys = new(StringComparer.Ordinal)
+    {
+        "interactive_only", "max_nodes", "breadth_first", "skip_zero_rect",
+        "include_ancestry", "ancestry_max_depth", "ancestry_max_bytes",
+        "since", "format", "include_meta"
+    };
+
+    static readonly HashSet<string> AllowedActTopKeys = new(StringComparer.Ordinal)
+    {
+        "id", "path", "input", "target", "type", "name", "name_contains", "aid", "automation_id",
+        "anchor", "index", "action", "text", "unit", "steps", "changes", "stop_on_error",
+        "foreground_policy", "idle_ms", "settle_ms",
+        "generation", "snapshot_generation", "snapshot", "collector_instance_id", "instance_id", "require_generation",
+        "include_ancestry"
+    };
+
+    static readonly HashSet<string> AllowedActTargetKeys = new(StringComparer.Ordinal)
+    {
+        "path", "id", "type", "name", "name_contains", "aid", "automation_id", "anchor", "index",
+        "generation", "snapshot_generation", "snapshot", "collector_instance_id", "instance_id", "require_generation"
+    };
+
+    static readonly HashSet<string> AllowedActStepKeys = new(StringComparer.Ordinal)
+    {
+        "action", "id", "path", "input", "target", "type", "name", "name_contains", "aid", "automation_id",
+        "anchor", "index", "text", "unit", "foreground_policy", "idle_ms", "settle_ms",
+        "generation", "snapshot_generation", "snapshot", "collector_instance_id", "instance_id", "require_generation"
+    };
+
+    static readonly HashSet<string> AllowedWaitStepKeys = new(StringComparer.Ordinal)
+    {
+        "action", "name_contains", "state", "timeout_ms", "foreground_policy"
+    };
+
+    static readonly HashSet<string> AllowedWaitKeys = new(StringComparer.Ordinal)
+    {
+        "name_contains", "state", "timeout_ms"
+    };
+
+    static readonly HashSet<string> AllowedShotKeys = new(StringComparer.Ordinal)
+    {
+        "path", "pid", "title_contains"
+    };
+
     CacheRequest NewCache(TreeScope scope)
     {
         var cr = new CacheRequest { TreeScope = scope, AutomationElementMode = AutomationElementMode.Full };
@@ -357,6 +426,7 @@ public partial class Engine : IDisposable
 
     string Attach(JsonObject a)
     {
+        RejectUnknownKeys(a, AllowedAttachKeys);
         var title = OptionalNonEmptyFilter(a, "title_contains");
         var pid = OptionalInt(a, "pid");
         var fgPolicy = OptionalForegroundPolicy(a, allowIdle: false);
@@ -405,6 +475,7 @@ public partial class Engine : IDisposable
 
     string Launch(JsonObject a)
     {
+        RejectUnknownKeys(a, AllowedLaunchKeys);
         var path = RequiredString(a, "path", "Pass the executable's absolute path in path.");
         if (string.IsNullOrWhiteSpace(path))
             throw new ToolError("BAD_ARGS", "Invalid parameter 'path': expected non-empty executable path, got empty string.", "Pass the executable's absolute path in path.");
@@ -492,6 +563,7 @@ public partial class Engine : IDisposable
     // Requires the app to have been started with --remote-debugging-port=<port>.
     string Cdp(JsonObject a)
     {
+        RejectUnknownKeys(a, AllowedCdpKeys);
         var action = OptionalStringOrDefault(a, "action", "targets");
         var port = OptionalIntOrDefault(a, "port", 9222);
         var root = "http://127.0.0.1:" + port;
@@ -700,6 +772,7 @@ public partial class Engine : IDisposable
 
     string Window(JsonObject a)
     {
+        RejectUnknownKeys(a, AllowedWindowKeys);
         var action = OptionalStringOrDefault(a, "action", "list");
         if (action is not ("list" or "show" or "hide" or "focus"))
             throw new ToolError("BAD_ARGS", "The requested app_window action is not supported.", "Set action to \"list\", \"show\", \"hide\", or \"focus\".");
@@ -801,6 +874,7 @@ public partial class Engine : IDisposable
     // DWM/composited surfaces), fall back to copying the screen region.
     string Shot(JsonObject a)
     {
+        RejectUnknownKeys(a, AllowedShotKeys);
         var path = RequiredString(a, "path", "Pass an absolute .png output path in path, for example C:/tmp/window.png.");
         if (string.IsNullOrWhiteSpace(path))
             throw new ToolError("BAD_ARGS", "Invalid parameter 'path': expected non-empty file path, got empty string.", "Pass an absolute .png output path in path, for example C:/tmp/window.png.");
@@ -872,6 +946,7 @@ public partial class Engine : IDisposable
 
     string Warmup(JsonObject a)
     {
+        RejectUnknownKeys(a, AllowedWarmupKeys);
         int minNodes = OptionalIntOrDefault(a, "min_nodes", 200);
         int timeout = OptionalPositiveIntOrDefault(a, "timeout_ms", 25000);
         var sw = Stopwatch.StartNew();
@@ -994,6 +1069,7 @@ public partial class Engine : IDisposable
 
     ToolOutput SnapshotWithMeta(JsonObject a)
     {
+        RejectUnknownKeys(a, AllowedSnapshotFullKeys);
         bool interactiveOnly = OptionalBoolOrDefault(a, "interactive_only", true);
         int maxNodes = OptionalIntOrDefault(a, "max_nodes", 600);
         bool breadthFirst = OptionalBoolOrDefault(a, "breadth_first", false);
@@ -1770,6 +1846,7 @@ public partial class Engine : IDisposable
             throw new ToolError("BAD_ARGS",
                 "include_ancestry is not supported by app_act or app_act changes.",
                 "Call full app_snapshot with include_ancestry=true to collect window-rooted ancestry evidence.");
+        RejectUnknownKeys(a, AllowedActTopKeys);
         if (OptionalArray(a, "steps") is JsonArray steps && steps.Count > 0) return RunStepsWithMeta(steps, a);
         var action = RequiredString(a, "action", "Pass one of the supported app_act actions: click, invoke, set_value, type, press, or toggle.");
         var text = OptionalString(a, "text");
@@ -1897,6 +1974,8 @@ public partial class Engine : IDisposable
     (AutomationElement El, ResolveMeta Meta) ResolveTargetWithMeta(JsonObject a, string? prefix = null)
     {
         var targetObj = OptionalObject(a, "target", prefix);
+        if (targetObj != null)
+            RejectUnknownKeys(targetObj, AllowedActTargetKeys, FormatFieldPath(prefix, "target"));
         bool topHasPath = a.ContainsKey("path");
         bool targetHasPath = targetObj != null && targetObj.ContainsKey("path");
         if (topHasPath || targetHasPath)
@@ -2628,6 +2707,7 @@ public partial class Engine : IDisposable
                 action = RequiredString(st, "action", $"Pass an action name in {stepPrefix}.action.", stepPrefix);
                 if (action == "wait")
                 {
+                    RejectUnknownKeys(st, AllowedWaitStepKeys, stepPrefix);
                     _ = OptionalForegroundPolicy(st, allowIdle: true, stepPrefix);
                     var waitLine = new JsonObject
                     {
@@ -2642,6 +2722,7 @@ public partial class Engine : IDisposable
                     ok++;
                     continue;
                 }
+                RejectUnknownKeys(st, AllowedActStepKeys, stepPrefix);
                 var text = OptionalString(st, "text", stepPrefix);
                 var input = OptionalString(st, "input", stepPrefix) ?? defaultInput;
                 var stepUnit = OptionalString(st, "unit", stepPrefix) ?? defaultUnit;
@@ -2834,6 +2915,8 @@ public partial class Engine : IDisposable
 
     string Wait(JsonObject a, string? prefix = null)
     {
+        if (string.IsNullOrEmpty(prefix))
+            RejectUnknownKeys(a, AllowedWaitKeys);
         var name = RequiredNonEmptyFilter(a, "name_contains", "Pass the window-name substring to wait for in name_contains.", prefix);
         var state = OptionalStringOrDefault(a, "state", "appear", prefix);
         // The contract defines exactly two states. Anything else used to fall through to the
@@ -2955,14 +3038,19 @@ public static class Tools
                 ["include_ancestry"] = B("default false; when true on a full snapshot, include deduplicated read-only window-rooted ancestry table and per-node ancestor chain evidence (rejected when combined with since)"),
                 ["ancestry_max_depth"] = I("optional max ancestor chain depth when include_ancestry=true; default 64, range 0..256"),
                 ["ancestry_max_bytes"] = I("optional max UTF-8 JSON byte budget for ancestry payload when include_ancestry=true; default 524288, range 256..4194304"),
-                ["since"] = S("optional event cursor; returns JSON delta (cannot be combined with include_ancestry=true)") }),
+                ["format"] = S("output text format: text (default) or json"),
+                ["include_meta"] = B("default false; when true with format=\"text\", appends '# capture ...' metadata line"),
+                ["since"] = S("optional event cursor; returns JSON delta (cannot be combined with include_ancestry=true)"),
+                ["subscription_id"] = S("optional subscription ID when using since"),
+                ["limit"] = I("1..256; default 64 (for since event delta)"),
+                ["max_bytes"] = I("512..262144; default 16384 (for since event delta)") }),
         EventDefinition(),
         Tool("app_act", "Act on an element addressed by a generation-qualified snapshot id, a structured window-rooted complete path selector (mutually exclusive with id and ordinary selector fields), or a live target {type|name|name_contains|aid}[+index]. Pass steps[] to run a sequence in ONE call; every step reports pre-action resolved identity, post-state, and (changes, default true) tree diff.",
             new JsonObject {
                 ["id"] = S("generation-qualified e-id from the latest snapshot (mutually exclusive with path)"),
                 ["path"] = new JsonObject {
                     ["type"] = "object",
-                    ["description"] = "optional window-rooted complete ancestor path selector (mutually exclusive with id and ordinary selector fields; level-by-level FindAllChildren with strict unique match): {segments: [[aid|null, name, control_type], ...], target: {type, name?, automation_id?}, completeness: \"complete\", snapshot_generation, collector_instance_id?, window_hwnd?, capture_id?, max_depth?, max_nodes?}",
+                    ["description"] = "optional window-rooted complete ancestor path selector (mutually exclusive with id and ordinary selector fields; level-by-level FindAllChildren with strict unique match): {segments: [[aid|null, name, control_type], ...], target: {type, name?, automation_id?}, completeness: \"complete\", snapshot_generation, collector_instance_id?, window_hwnd?, window_hwnd_dec?, capture_id?, max_depth?, max_nodes?}",
                     ["properties"] = new JsonObject {
                         ["segments"] = new JsonObject { ["type"] = "array", ["description"] = "complete ancestor tuples [automation_id_or_null, name, control_type] from depth 0 to direct parent (empty [] for window direct child)" },
                         ["target"] = new JsonObject {
@@ -2970,7 +3058,8 @@ public static class Tools
                             ["properties"] = new JsonObject {
                                 ["type"] = S("required UIA ControlType of target element"),
                                 ["name"] = S("optional exact case-sensitive target Name"),
-                                ["automation_id"] = S("optional exact case-sensitive target AutomationId")
+                                ["automation_id"] = S("optional exact case-sensitive target AutomationId"),
+                                ["aid"] = S("alias for automation_id")
                             },
                             ["required"] = new JsonArray("type")
                         },
@@ -2978,6 +3067,7 @@ public static class Tools
                         ["snapshot_generation"] = I("required active snapshot generation matching the attached window"),
                         ["collector_instance_id"] = S("optional active collector instance ID; mismatch returns STALE_ID"),
                         ["window_hwnd"] = S("optional attached window HWND (hex 0x... or decimal); mismatch returns WINDOW_MISMATCH"),
+                        ["window_hwnd_dec"] = I("optional attached window HWND in decimal; mismatch returns WINDOW_MISMATCH"),
                         ["capture_id"] = S("optional source capture_id echoed into resolved.path_evidence"),
                         ["max_depth"] = I("optional max ancestor depth budget; default 64, range 0..256"),
                         ["max_nodes"] = I("optional max live children inspected across traversal; default 2000, range 1..10000")
@@ -2985,16 +3075,24 @@ public static class Tools
                     ["required"] = new JsonArray("segments", "target", "completeness", "snapshot_generation")
                 },
                 ["input"] = S("pattern (default: UIA patterns only, never touches the mouse or keyboard) | physical (real mouse/keyboard)"),
-                ["target"] = new JsonObject { ["type"] = "object", ["description"] = "selector: {type, name, name_contains, aid, anchor, index} or {path} (do not mix path with id or ordinary selector fields)" },
+                ["target"] = new JsonObject { ["type"] = "object", ["description"] = "selector: {type, name, name_contains, aid, automation_id, anchor, index, id, generation, snapshot_generation, snapshot, collector_instance_id, instance_id, require_generation} or {path} (do not mix path with id or ordinary selector fields)" },
                 ["type"] = S("ControlType name (shorthand for target.type)"),
                 ["name"] = S("exact Name (shorthand for target.name)"),
                 ["name_contains"] = S("Name substring (shorthand for target.name_contains)"),
                 ["aid"] = S("AutomationId (shorthand for target.aid)"),
+                ["automation_id"] = S("alias for aid (AutomationId)"),
+                ["anchor"] = S("nearest named ancestor filter when multiple elements match"),
                 ["index"] = I("0-based pick when several elements match; omit to require a unique match (forbidden with path)"),
+                ["generation"] = I("alias for snapshot_generation"),
+                ["snapshot_generation"] = I("explicit snapshot generation for snapshot id qualification"),
+                ["snapshot"] = I("alias for snapshot_generation"),
+                ["collector_instance_id"] = S("collector instance ID for snapshot id qualification"),
+                ["instance_id"] = S("alias for collector_instance_id"),
+                ["require_generation"] = B("require generation qualification even when ORCA_UIA_ALLOW_BARE_ID=1"),
                 ["action"] = S("click|invoke|set_value|type|press|toggle (single-step form)"),
                 ["text"] = S("value / text / key name"),
                 ["unit"] = S("set_value only: auto (default, same as native) | native (the control's own Min..Max) | percent (0..100). Common-control trackbars (msctls_trackbar32) answer ValuePattern in percent, so auto is native: the caller's value is converted from the control's Min..Max and verified against TBM_GETPOS; the receipt then carries unit/requested/applied/applied_verified/native_value/native_min/native_max"),
-                ["steps"] = new JsonObject { ["type"] = "array", ["description"] = "sequence: [{action|wait, id|path|target|type|name|name_contains|aid|index, text, input, unit, state, timeout_ms, foreground_policy, idle_ms, settle_ms}]" },
+                ["steps"] = new JsonObject { ["type"] = "array", ["description"] = "sequence: [{action|wait, id|path|target|type|name|name_contains|aid|automation_id|anchor|index, text, input, unit, state, timeout_ms, foreground_policy, idle_ms, settle_ms, generation, snapshot_generation, snapshot, collector_instance_id, instance_id, require_generation}]" },
                 ["changes"] = B("report appeared/removed/enabled-changed nodes; default true for steps, false for a single act"),
                 ["stop_on_error"] = B("stop the sequence at the first failed step; default true"),
                 ["foreground_policy"] = S("allow|allow_on_idle|forbid (default forbid): whether physical input may take the foreground; also settable per step"),

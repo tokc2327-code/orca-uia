@@ -18,6 +18,30 @@ public partial class Engine
     const int JournalLimit = 2048;
     static readonly string[] DefaultEventKinds = ["structure", "property", "appear", "gone", "focus"];
     static readonly string[] EventKinds = ["structure", "property", "appear", "gone", "focus", "window_opened"];
+    static readonly HashSet<string> AllowedSnapshotDeltaKeys = new(StringComparer.Ordinal)
+    {
+        "since", "subscription_id", "limit", "max_bytes", "include_ancestry"
+    };
+    static readonly HashSet<string> AllowedEventsTopKeys = new(StringComparer.Ordinal)
+    {
+        "action", "window", "kinds", "debounce_ms", "lease_s", "subscription_id", "since", "limit", "max_bytes", "include_ancestry"
+    };
+    static readonly HashSet<string> AllowedEventsSubscribeKeys = new(StringComparer.Ordinal)
+    {
+        "action", "window", "kinds", "debounce_ms", "lease_s", "include_ancestry"
+    };
+    static readonly HashSet<string> AllowedEventsPollKeys = new(StringComparer.Ordinal)
+    {
+        "action", "since", "subscription_id", "limit", "max_bytes", "include_ancestry"
+    };
+    static readonly HashSet<string> AllowedEventsIdActionKeys = new(StringComparer.Ordinal)
+    {
+        "action", "subscription_id", "include_ancestry"
+    };
+    static readonly HashSet<string> AllowedEventsWindowKeys = new(StringComparer.Ordinal)
+    {
+        "pid", "title_contains"
+    };
     readonly Dictionary<string, Watch> watches = new();
     readonly Dictionary<string, string> stoppedWatches = new();
     AutomationElement? lastSnapshotWindow;
@@ -147,6 +171,7 @@ public partial class Engine
             throw new ToolError("BAD_ARGS",
                 "include_ancestry=true is only supported on full app_snapshot and cannot be combined with since.",
                 "Omit since to run a full app_snapshot with include_ancestry=true, or set include_ancestry=false when polling event deltas with since.");
+        RejectUnknownKeys(args, AllowedSnapshotDeltaKeys);
         EventsTick();
         return PollEventsWithMeta(args, true);
     }
@@ -159,6 +184,7 @@ public partial class Engine
             throw new ToolError("BAD_ARGS",
                 "include_ancestry is not supported by app_events.",
                 "Call full app_snapshot with include_ancestry=true to collect window-rooted ancestry evidence.");
+        RejectUnknownKeys(args, AllowedEventsTopKeys);
         EventsTick();
         var action = RequiredString(args, "action", "Set action to subscribe, poll, unsubscribe, or status.");
         return action switch
@@ -173,6 +199,7 @@ public partial class Engine
 
     string Subscribe(JsonObject args)
     {
+        RejectUnknownKeys(args, AllowedEventsSubscribeKeys);
         string[] requested;
         if (OptionalArray(args, "kinds") is JsonArray arr)
         {
@@ -194,6 +221,7 @@ public partial class Engine
             throw new ToolError("BAD_ARGS", "The kinds list is empty or contains an unsupported event kind.", "Pass one or more of structure, property, appear, gone, focus, or window_opened in kinds.");
 
         var filter = OptionalObject(args, "window");
+        if (filter is not null) RejectUnknownKeys(filter, AllowedEventsWindowKeys, "window");
         int? pid = filter is not null ? OptionalInt(filter, "pid", "window") : null;
         string? title = filter is not null ? OptionalNonEmptyFilter(filter, "title_contains", "window") : null;
 
@@ -473,6 +501,7 @@ public partial class Engine
 
     string Unsubscribe(JsonObject args)
     {
+        RejectUnknownKeys(args, AllowedEventsIdActionKeys);
         var watch = GetWatch(OptionalString(args, "subscription_id") ?? "");
         var count = watch.Unregister.Count;
         watches.Remove(watch.Id);
@@ -486,6 +515,7 @@ public partial class Engine
 
     string EventStatus(JsonObject args)
     {
+        RejectUnknownKeys(args, AllowedEventsIdActionKeys);
         if (OptionalString(args, "subscription_id") is string id)
             return Json(StatusOf(GetWatch(id)));
         return Json(new { active_subscriptions = watches.Count,
@@ -506,6 +536,7 @@ public partial class Engine
 
     ToolOutput PollEventsWithMeta(JsonObject args, bool delta)
     {
+        if (!delta) RejectUnknownKeys(args, AllowedEventsPollKeys);
         var cursor = OptionalString(args, "since");
         string? id = OptionalString(args, "subscription_id");
         int limit = Bounded(args, "limit", 64, 1, 256);

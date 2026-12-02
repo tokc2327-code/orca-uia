@@ -164,4 +164,27 @@ public partial class Engine
         if (node is JsonArray arr) return arr;
         throw WrongTypeError(FormatFieldPath(prefix, key), "array", node);
     }
+
+    internal static void RejectUnknownKeys(JsonObject obj, IReadOnlySet<string> allowed, string? prefix = null)
+    {
+        List<string>? unknownPaths = null;
+        foreach (var kv in obj)
+        {
+            if (!allowed.Contains(kv.Key))
+            {
+                unknownPaths ??= new List<string>();
+                unknownPaths.Add(FormatFieldPath(prefix, kv.Key));
+            }
+        }
+        if (unknownPaths is { Count: > 0 })
+        {
+            var scope = string.IsNullOrEmpty(prefix) ? "arguments" : prefix;
+            var allowedList = string.Join(", ", allowed.OrderBy(k => k, StringComparer.Ordinal));
+            var label = unknownPaths.Count == 1 ? "parameter" : "parameters";
+            throw new ToolError(
+                "BAD_ARGS",
+                $"Unknown {label} in {scope}: {string.Join(", ", unknownPaths)}. Allowed keys for {scope}: {allowedList}.",
+                $"Remove unsupported {label} ({string.Join(", ", unknownPaths)}) and use only allowed keys for {scope}: {allowedList}.");
+        }
+    }
 }

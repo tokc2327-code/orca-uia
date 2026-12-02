@@ -4,6 +4,13 @@
 
 - **app_wait 的 state 不再静默降级**:state 只接受 appear / gone(区分大小写),其他任何值返回 BAD_ARGS。修前 state:"enabled" 会落进 (state == "appear") == present 的比较、被当成 gone 处理——对存在的元素永远超时,对不存在的元素反而立刻 ok,会让人写出反向断言。
 - **app_window 的 list 明确交代截断**:新增 returned(本次明细条数)与 truncated(count > returned)。count 仍是全部匹配数,明细仍封顶 WindowListLimit(20),但调用方不用再靠 count 和数组长度对不上来猜。
+- **未知工具参数拒绝与兼容迁移（可见行为变化）**:
+  - **变化说明**:此前所有工具对拼写错误或未识别的顶层参数与嵌套对象字段会**静默忽略**（例如 `app_wait` 传 `statee="gone"` 静默退回 `appear`、`app_window` 传 `bogus_key=1` 仍返回 `ok`）。自本版本起，全部 10 个注册工具顶层参数及工具自有嵌套对象（`app_act.target`、`app_act.path`、`app_act.path.target`、`app_act.steps[i]`、`app_events.window`）在执行动作/启动进程前统一拒绝未知键并返回 `BAD_ARGS`，错误信息显式写出错误字段路径（如 `statee`、`bogus_key`、`target.nmae`、`window.bogus`、`steps[1].bogus_step_key`）及该位置的合法键清单。`app_act.steps[]` 到达未知字段坏步时遵循逐步回执契约（该步报 `BAD_ARGS`，外层 `isError=false`，保留前序步结果与 `stop_on_error` 语义）。
+  - **确认保留的合法与兼容字段**:
+    - `app_snapshot`:除基础参数外，保留已支持但此前 schema 漏列的 `format`（`"text"|"json"`）、`include_meta`，以及配合 `since` 使用的 `subscription_id`、`limit`、`max_bytes`（已同步补齐至 `tools/list` schema；不带 `since` 时传 `limit`/`max_bytes`/`subscription_id` 报 `BAD_ARGS`）。
+    - `app_act` / `app_act.target` / `app_act.steps[i]`:保留 `automation_id`（`aid` 别名）、`anchor`、世代/实例限定字段（`generation`、`snapshot_generation`、`snapshot`、`collector_instance_id`、`instance_id`、`require_generation`）；`app_act.path` 与 `path.target` 保留 `window_hwnd_dec` 与 `aid`；对 `app_events` 与 `app_act` 传 `include_ancestry: true` 仍保留既有专用 `BAD_ARGS` 提示。
+    - `target.control_type` 不属于合法字段（规范键为 `type`），现在起明确报 `BAD_ARGS`。
+  - **协议层豁免边界**:JSON-RPC 外层字段（`jsonrpc`、`id`、`method`、`params`）、MCP `initialize` 扩展字段及 `tools/call` 中 `arguments` 之外的协议扩展（如 `_meta`）不受影响，仅校验工具参数及工具自有嵌套对象。
 - 文档同步:docs/mcp-contract.md、README.md、README.zh-CN.md。
 
 ## 0.7.0 — 2026-12-01 (UIA-Refute-Runtime + UIA-Path-Selector + UIA-Ancestry + UIA-2026-11-30-01)
