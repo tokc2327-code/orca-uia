@@ -359,7 +359,7 @@ public partial class Engine : IDisposable
     {
         var title = OptionalNonEmptyFilter(a, "title_contains");
         var pid = OptionalInt(a, "pid");
-        var fgPolicy = OptionalString(a, "foreground_policy");
+        var fgPolicy = OptionalForegroundPolicy(a, allowIdle: false);
         bool preloadSampled = OptionalBoolOrDefault(a, "preload", true);
         int preloadMsLimit = OptionalIntOrDefault(a, "preload_ms", 1500);
         if (title == null && pid == null) throw new ToolError("BAD_ARGS", "Neither title_contains nor pid was provided.", "Pass title_contains or pid; call app_window with action=\"list\" to inspect available windows.");
@@ -415,8 +415,9 @@ public partial class Engine : IDisposable
         // Chromium hosts, and let the caller force it on or off explicitly.
         var force = OptionalBool(a, "force_accessibility") ?? LooksLikeChromium(path);
         var title = OptionalNonEmptyFilter(a, "title_contains"); // needed when the launcher exits (e.g. code.cmd)
-        int timeoutMs = OptionalIntOrDefault(a, "timeout_ms", 30000);
-        bool keepForeground = OptionalString(a, "foreground_policy") == "allow";
+        int timeoutMs = OptionalPositiveIntOrDefault(a, "timeout_ms", 30000);
+        var fgPolicy = OptionalForegroundPolicy(a, allowIdle: false);
+        bool keepForeground = fgPolicy == "allow";
         bool preloadSampled = OptionalBoolOrDefault(a, "preload", true);
         int preloadMsLimit = OptionalIntOrDefault(a, "preload_ms", 1500);
         if (force) args += " --force-renderer-accessibility";
@@ -494,7 +495,7 @@ public partial class Engine : IDisposable
         var action = OptionalStringOrDefault(a, "action", "targets");
         var port = OptionalIntOrDefault(a, "port", 9222);
         var root = "http://127.0.0.1:" + port;
-        var rawTimeoutMs = OptionalInt(a, "timeout_ms");
+        var rawTimeoutMs = OptionalPositiveInt(a, "timeout_ms");
         var timeoutMs = rawTimeoutMs ?? 15000;
         var sel = OptionalStringOrDefault(a, "selector", "[contenteditable=\"true\"]");
         var urlFilter = OptionalNonEmptyFilter(a, "url_contains");
@@ -705,7 +706,8 @@ public partial class Engine : IDisposable
         var pid = OptionalInt(a, "pid");
         var title = OptionalNonEmptyFilter(a, "title_contains");
         var cls = OptionalNonEmptyFilter(a, "class_contains");
-        var fgPolicy = OptionalString(a, "foreground_policy");
+        var fgPolicy = OptionalForegroundPolicy(a, allowIdle: true);
+        _ = OptionalInt(a, "idle_ms");
         int settleMs = OptionalIntOrDefault(a, "settle_ms", 400);
         var all = new List<WinInfo>();
         NativeWin.EnumWindows((h, _) =>
@@ -871,7 +873,7 @@ public partial class Engine : IDisposable
     string Warmup(JsonObject a)
     {
         int minNodes = OptionalIntOrDefault(a, "min_nodes", 200);
-        int timeout = OptionalIntOrDefault(a, "timeout_ms", 25000);
+        int timeout = OptionalPositiveIntOrDefault(a, "timeout_ms", 25000);
         var sw = Stopwatch.StartNew();
         int cold = CountNodes(), prev = cold, cur = cold, stableRuns = 0;
         while (sw.ElapsedMilliseconds < timeout)
@@ -1775,7 +1777,7 @@ public partial class Engine : IDisposable
         var unit = OptionalString(a, "unit");
         bool reportChanges = OptionalBoolOrDefault(a, "changes", false);
         _ = OptionalBoolOrDefault(a, "stop_on_error", true);
-        var fgPolicy = OptionalString(a, "foreground_policy");
+        var fgPolicy = OptionalForegroundPolicy(a, allowIdle: true);
         _ = OptionalIntOrDefault(a, "idle_ms", 3000);
         int settleMs = OptionalIntOrDefault(a, "settle_ms", 150);
         var (el, resolveMeta) = ResolveTargetWithMeta(a);
@@ -2112,7 +2114,7 @@ public partial class Engine : IDisposable
     // be opted into per call. Default is forbid: failing closed beats stealing the cursor.
     static void AssertForegroundAllowed(JsonObject? a, string op, string? prefix = null)
     {
-        var policy = a is null ? "forbid" : OptionalStringOrDefault(a, "foreground_policy", "forbid", prefix);
+        var policy = a is null ? "forbid" : (OptionalForegroundPolicy(a, allowIdle: true, prefix) ?? "forbid");
         if (policy == "allow") return;
         if (policy == "allow_on_idle")
         {
@@ -2122,10 +2124,8 @@ public partial class Engine : IDisposable
             throw new ToolError("USER_ACTIVE", $"{op} needs an idle machine: only {idle} ms since the last input, {need} ms required",
                 "retry after the person stops typing, or pass foreground_policy:\"allow\" to take over now");
         }
-        if (policy == "forbid")
-            throw new ToolError("FOREGROUND_FORBIDDEN", $"{op} would steal foreground from the person using the machine",
-                "use a UIA pattern instead (input:\"pattern\"), or app_cdp, or pass foreground_policy:\"allow\"");
-        throw new ToolError("BAD_ARGS", $"Unsupported foreground_policy value: \"{policy}\".", "Set foreground_policy to allow, allow_on_idle, or forbid.");
+        throw new ToolError("FOREGROUND_FORBIDDEN", $"{op} would steal foreground from the person using the machine",
+            "use a UIA pattern instead (input:\"pattern\"), or app_cdp, or pass foreground_policy:\"allow\"");
     }
 
     // ---------- one action, no snapshot bookkeeping ----------
@@ -2605,7 +2605,7 @@ public partial class Engine : IDisposable
         bool stopOnError = OptionalBoolOrDefault(a, "stop_on_error", true);
         var defaultInput = OptionalStringOrDefault(a, "input", "pattern");
         var defaultUnit = OptionalString(a, "unit");
-        _ = OptionalString(a, "foreground_policy");
+        var topFgPolicy = OptionalForegroundPolicy(a, allowIdle: true);
         _ = OptionalIntOrDefault(a, "idle_ms", 3000);
         var sb = new StringBuilder();
         var stepsOut = new JsonArray();
@@ -2628,6 +2628,7 @@ public partial class Engine : IDisposable
                 action = RequiredString(st, "action", $"Pass an action name in {stepPrefix}.action.", stepPrefix);
                 if (action == "wait")
                 {
+                    _ = OptionalForegroundPolicy(st, allowIdle: true, stepPrefix);
                     var waitLine = new JsonObject
                     {
                         ["i"] = done,
@@ -2644,7 +2645,7 @@ public partial class Engine : IDisposable
                 var text = OptionalString(st, "text", stepPrefix);
                 var input = OptionalString(st, "input", stepPrefix) ?? defaultInput;
                 var stepUnit = OptionalString(st, "unit", stepPrefix) ?? defaultUnit;
-                var stepFgPolicy = OptionalString(st, "foreground_policy", stepPrefix);
+                var stepFgPolicy = OptionalForegroundPolicy(st, allowIdle: true, stepPrefix);
                 _ = OptionalInt(st, "idle_ms", stepPrefix);
                 int stepSettle = OptionalInt(st, "settle_ms", stepPrefix) ?? settleDefault;
                 var (el, resolveMeta) = ResolveTargetWithMeta(st, stepPrefix);
@@ -2653,7 +2654,7 @@ public partial class Engine : IDisposable
                 var before = reportChanges ? SnapshotNames() : null;
                 // foreground_policy may be set per step or once for the whole call.
                 var pol = stepFgPolicy != null ? st : a;
-                bool giveBack = (stepFgPolicy ?? OptionalString(a, "foreground_policy") ?? "forbid") != "allow";
+                bool giveBack = (stepFgPolicy ?? topFgPolicy ?? "forbid") != "allow";
                 var fgWas = giveBack ? NativeWin.GetForegroundWindow() : IntPtr.Zero;
                 var used = RunAction(el, action, text, input, pol, stepUnit, stepExtra);
                 Thread.Sleep(stepSettle);
@@ -2842,7 +2843,7 @@ public partial class Engine : IDisposable
         if (state != "appear" && state != "gone")
             throw new ToolError("BAD_ARGS", $"Unsupported {FormatFieldPath(prefix, "state")} '{state}'.",
                 "Set state to appear or gone. Only those two are defined; to wait until an element becomes enabled, poll app_snapshot and read that node's enabled field.");
-        int timeout = OptionalIntOrDefault(a, "timeout_ms", 5000, prefix);
+        int timeout = OptionalPositiveIntOrDefault(a, "timeout_ms", 5000, prefix);
         var sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < timeout)
         {
@@ -2924,16 +2925,19 @@ public static class Tools
                 ["force_accessibility"] = B("add --force-renderer-accessibility; default: only for known Chromium/Electron hosts"),
                 ["preload"] = B("default true; false skips the preload pass and returns nodes=null"),
                 ["preload_ms"] = I("how long to wait for a lazily-built tree; default 1500, stops early when the node count settles"),
-                ["timeout_ms"] = I("default 30000") }, "path"),
+                ["timeout_ms"] = I("positive integer (>= 1); default 30000"),
+                ["foreground_policy"] = S("allow|forbid (default forbid): default sets WS_EX_NOACTIVATE and restores previous foreground; allow skips that") }, "path"),
         Tool("app_attach", "Attach to an already running window by title substring or pid. Preloads the tree (Electron/Chromium build it lazily) unless preload=false.",
             new JsonObject { ["title_contains"] = S("title substring"), ["pid"] = I("process id"),
-                ["preload"] = B("default true"), ["preload_ms"] = I("default 1500") }),
+                ["preload"] = B("default true"), ["preload_ms"] = I("default 1500"),
+                ["foreground_policy"] = S("allow|forbid (default forbid): default sets WS_EX_NOACTIVATE on the attached window; allow skips that") }),
         Tool("app_warmup", "Wake a lazily-built Chromium accessibility tree: poll node count until stable. Call after launch/attach for Electron apps.",
-            new JsonObject { ["min_nodes"] = I("default 200"), ["timeout_ms"] = I("default 25000") }),
+            new JsonObject { ["min_nodes"] = I("default 200"), ["timeout_ms"] = I("positive integer (>= 1); default 25000") }),
         Tool("app_window", "Find, list, show or hide a top-level window by pid/title/class. Hidden and tray windows are included: UIA cannot see those, but the HWND is still there and ShowWindow brings them back without touching the mouse.",
             new JsonObject { ["action"] = S("list (default) | show | hide | focus"), ["pid"] = I("process id"),
                 ["title_contains"] = S("title substring"), ["class_contains"] = S("window class substring, e.g. Tauri Window"),
                 ["foreground_policy"] = S("allow|allow_on_idle|forbid (default forbid): show never activates unless allow; focus needs this"),
+                ["idle_ms"] = I("allow_on_idle: required quiet time before focusing, default 3000"),
                 ["settle_ms"] = I("default 400") }),
         Tool("app_cdp", "Chromium/Electron editors (contenteditable) have no Value pattern and no HWND, so UIA and WM_SETTEXT both fail. This talks to the renderer's DevTools protocol instead: full text lands in the box with no OS keyboard and no mouse. Needs the app started with --remote-debugging-port=<port>.",
             new JsonObject { ["action"] = S("targets (default) | eval | focus | insert_text | clear | click | wait_for | key"),
@@ -2941,7 +2945,7 @@ public static class Tools
                 ["selector"] = S("CSS selector, default [contenteditable=\"true\"]"),
                 ["expression"] = S("JS for eval"), ["key"] = S("Enter | Tab | Escape | Backspace | ArrowDown | ArrowUp"),
                 ["clear_first"] = B("empty the box first, default false"), ["url_contains"] = S("page url filter"),
-                ["title_contains"] = S("page title filter"), ["timeout_ms"] = I("default 15000") }),
+                ["title_contains"] = S("page title filter"), ["timeout_ms"] = I("positive integer (>= 1); default 15000 (wait_for poll budget default 10000)") }),
         Tool("app_snapshot", "Return the control tree as text with snapshot-scoped ids (e1, e2...). Ids die on the next snapshot. Optional include_ancestry=true adds read-only window-rooted ancestor chain evidence for full snapshots only (rejected with since).",
             new JsonObject {
                 ["interactive_only"] = B("default true"),
@@ -2990,14 +2994,14 @@ public static class Tools
                 ["action"] = S("click|invoke|set_value|type|press|toggle (single-step form)"),
                 ["text"] = S("value / text / key name"),
                 ["unit"] = S("set_value only: auto (default, same as native) | native (the control's own Min..Max) | percent (0..100). Common-control trackbars (msctls_trackbar32) answer ValuePattern in percent, so auto is native: the caller's value is converted from the control's Min..Max and verified against TBM_GETPOS; the receipt then carries unit/requested/applied/applied_verified/native_value/native_min/native_max"),
-                ["steps"] = new JsonObject { ["type"] = "array", ["description"] = "sequence: [{action|wait, id|path|target|type|name|name_contains|aid|index, text, settle_ms}]" },
+                ["steps"] = new JsonObject { ["type"] = "array", ["description"] = "sequence: [{action|wait, id|path|target|type|name|name_contains|aid|index, text, input, unit, state, timeout_ms, foreground_policy, idle_ms, settle_ms}]" },
                 ["changes"] = B("report appeared/removed/enabled-changed nodes; default true for steps, false for a single act"),
                 ["stop_on_error"] = B("stop the sequence at the first failed step; default true"),
                 ["foreground_policy"] = S("allow|allow_on_idle|forbid (default forbid): whether physical input may take the foreground; also settable per step"),
                 ["idle_ms"] = I("allow_on_idle: required quiet time before taking over, default 3000"),
                 ["settle_ms"] = I("default 150") }),
         Tool("app_wait", "Wait until an element whose name contains a substring appears or disappears.",
-            new JsonObject { ["name_contains"] = S("substring"), ["state"] = S("appear|gone"), ["timeout_ms"] = I("default 5000") }, "name_contains"),
+            new JsonObject { ["name_contains"] = S("substring"), ["state"] = S("appear|gone"), ["timeout_ms"] = I("positive integer (>= 1); default 5000") }, "name_contains"),
         Tool("app_shot", "Save a PNG of one top-level window via PrintWindow (no screen copy: the pixels always belong to that window, never to whatever covers it) so a vision-capable client can look at it. Returns the absolute path and size.",
             new JsonObject { ["path"] = S("absolute .png path to write"), ["title_contains"] = S("window title substring"), ["pid"] = I("process id") }, "path"),
     };

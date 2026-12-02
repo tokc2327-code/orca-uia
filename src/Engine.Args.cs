@@ -104,6 +104,38 @@ public partial class Engine
     internal static int OptionalIntOrDefault(JsonObject a, string key, int fallback, string? prefix = null) =>
         OptionalInt(a, key, prefix) ?? fallback;
 
+    internal static int? OptionalPositiveInt(JsonObject a, string key, string? prefix = null)
+    {
+        var value = OptionalInt(a, key, prefix);
+        if (value is int v && v < 1)
+        {
+            var path = FormatFieldPath(prefix, key);
+            throw new ToolError(
+                "BAD_ARGS",
+                $"Invalid parameter '{path}': expected positive integer (>= 1), got {v}.",
+                $"Pass a positive integer (>= 1) for {path}, or omit {path} to use the default.");
+        }
+        return value;
+    }
+
+    internal static int OptionalPositiveIntOrDefault(JsonObject a, string key, int fallback, string? prefix = null) =>
+        OptionalPositiveInt(a, key, prefix) ?? fallback;
+
+    internal static string? OptionalForegroundPolicy(JsonObject a, bool allowIdle, string? prefix = null)
+    {
+        var value = OptionalString(a, "foreground_policy", prefix);
+        if (value is null) return null;
+        if (value == "allow" || value == "forbid" || (allowIdle && value == "allow_on_idle"))
+            return value;
+
+        var path = FormatFieldPath(prefix, "foreground_policy");
+        var allowed = allowIdle ? "allow, allow_on_idle, or forbid" : "allow or forbid";
+        throw new ToolError(
+            "BAD_ARGS",
+            $"Invalid parameter '{path}': unsupported value '{value}'; expected {allowed}.",
+            $"Set {path} to {allowed}.");
+    }
+
     internal static bool? OptionalBool(JsonObject a, string key, string? prefix = null)
     {
         if (!a.TryGetPropertyValue(key, out var node) || node is null) return null;
