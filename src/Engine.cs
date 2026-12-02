@@ -433,8 +433,10 @@ public partial class Engine : IDisposable
         bool preloadSampled = OptionalBoolOrDefault(a, "preload", true);
         int preloadMsLimit = OptionalIntOrDefault(a, "preload_ms", 1500);
         if (title == null && pid == null) throw new ToolError("BAD_ARGS", "Neither title_contains nor pid was provided.", "Pass title_contains or pid; call app_window with action=\"list\" to inspect available windows.");
-        win = FindWindow(pid, title) ?? throw new ToolError("WINDOW_NOT_FOUND", "No matching UIA top-level window was found.",
-            "Call app_window with action=\"list\" to verify pid and title_contains. Note that app_window lists Win32 EnumWindows (including hidden windows; total count, up to 20 items), whereas app_attach only searches UIA desktop direct children (not filtered by IsWindowVisible), so the two lists can differ.");
+        win = FindWindow(pid, title) ?? throw new ToolError(
+            "WINDOW_NOT_FOUND",
+            "No attachable UIA top-level window was found (app_window enumerates a broader Win32 set that does not guarantee attachability).",
+            "app_window action=\"list\" uses Win32 EnumWindows (including hidden visible:false windows, zero-rect/tool/IME/cloaked/background helpers, and UIPI-protected windows; up to 20 items returned), so being listed by app_window does not guarantee app_attach can attach. app_attach only searches UIA desktop direct children with readable UIA Name, ProcessId, and BoundingRectangle (matching pid and case-insensitive UIA Name substring title_contains, preferring >=80x60 before smaller rects). Check app_window list for visible:true, non-zero rect, and non-elevated windows; if visible:false, call app_window action=\"show\" first and retry app_attach (or attach by owner pid for UWP/packaged apps).");
         long gen = AdvanceGeneration(clearRecipes: true, clearLastSnapshot: true);
         IntPtr hw = IntPtr.Zero;
         try { hw = new IntPtr(win.Properties.NativeWindowHandle.ValueOrDefault); } catch (Exception) { }
@@ -3010,13 +3012,13 @@ public static class Tools
                 ["preload_ms"] = I("how long to wait for a lazily-built tree; default 1500, stops early when the node count settles"),
                 ["timeout_ms"] = I("positive integer (>= 1); default 30000"),
                 ["foreground_policy"] = S("allow|forbid (default forbid): default sets WS_EX_NOACTIVATE and restores previous foreground; allow skips that") }, "path"),
-        Tool("app_attach", "Attach to an already running window by title substring or pid. Preloads the tree (Electron/Chromium build it lazily) unless preload=false.",
+        Tool("app_attach", "Attach to an already running UIA-visible top-level window by UIA Name substring or pid (narrower than app_window's Win32 EnumWindows list: hidden, background, tool, or UIPI-elevated windows listed by app_window are not attachable until visible/accessible). Preloads the tree (Electron/Chromium build it lazily) unless preload=false.",
             new JsonObject { ["title_contains"] = S("title substring"), ["pid"] = I("process id"),
                 ["preload"] = B("default true"), ["preload_ms"] = I("default 1500"),
                 ["foreground_policy"] = S("allow|forbid (default forbid): default sets WS_EX_NOACTIVATE on the attached window; allow skips that") }),
         Tool("app_warmup", "Wake a lazily-built Chromium accessibility tree: poll node count until stable. Call after launch/attach for Electron apps.",
             new JsonObject { ["min_nodes"] = I("default 200"), ["timeout_ms"] = I("positive integer (>= 1); default 25000") }),
-        Tool("app_window", "Find, list, show or hide a top-level window by pid/title/class. Hidden and tray windows are included: UIA cannot see those, but the HWND is still there and ShowWindow brings them back without touching the mouse.",
+        Tool("app_window", "Find, list, show or hide a top-level Win32 HWND by pid/title/class. EnumWindows includes hidden (visible:false), tray, and helper windows that UIA/app_attach cannot see; list returns {count, returned, truncated, windows} (up to 20 items). ShowWindow brings hidden windows back without touching the mouse.",
             new JsonObject { ["action"] = S("list (default) | show | hide | focus"), ["pid"] = I("process id"),
                 ["title_contains"] = S("title substring"), ["class_contains"] = S("window class substring, e.g. Tauri Window"),
                 ["foreground_policy"] = S("allow|allow_on_idle|forbid (default forbid): show never activates unless allow; focus needs this"),

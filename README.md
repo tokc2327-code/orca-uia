@@ -2,7 +2,7 @@
 
 # orca-uia
 
-**0.7.0** · [Release highlights](docs/whats-new-0.7.0.md#english) · [中文](README.zh-CN.md)
+**0.7.1** · [Changelog](CHANGELOG.md) · [0.7.0 highlights](docs/whats-new-0.7.0.md#english) · [中文](README.zh-CN.md)
 
 **Pattern-first, zero-mouse Windows UI Automation MCP server for AI agents.**
 
@@ -89,9 +89,9 @@ Register the executable as a stdio MCP server:
 | Tool | Purpose | Key Parameters |
 | --- | --- | --- |
 | `app_launch` | Launch an app (auto-injects `--force-renderer-accessibility` for known Chromium/Electron hosts) and attach | `path`, `args`, `title_contains`, `force_accessibility`, `preload_ms` |
-| `app_attach` | Attach to a running top-level window (skips tiny tray/IME stubs) and preload its UIA tree | `title_contains`, `pid`, `preload`, `preload_ms` |
+| `app_attach` | Attach to a running UIA-visible top-level window (searches UIA desktop direct children, narrower than `app_window`) and preload its UIA tree | `title_contains`, `pid`, `preload`, `preload_ms`, `foreground_policy` |
 | `app_warmup` | Poll descendant node count until a lazily-built Electron/Chromium AX tree stabilizes | `min_nodes`, `timeout_ms` |
-| `app_window` | List, show, hide, or focus top-level `HWND`s — including hidden/tray windows invisible to UIA | `action` (`list\|show\|hide\|focus`), `pid`, `title_contains`, `class_contains` |
+| `app_window` | List (`{count, returned, truncated, windows}` up to 20 items), show, hide, or focus top-level Win32 `HWND`s — broader than `app_attach` (includes hidden/tray/helper windows that UIA cannot attach to) | `action` (`list\|show\|hide\|focus`), `pid`, `title_contains`, `class_contains`, `foreground_policy` |
 | `app_cdp` | Drive Chromium/Electron `contenteditable` editors & DOM directly via DevTools Protocol (zero OS input) | `action` (`targets\|eval\|focus\|insert_text\|clear\|click\|wait_for\|key`), `port`, `selector`, `text` |
 | `app_snapshot` | Dump the visible control tree as compact text with snapshot-scoped IDs (`e1`, `e2`...) and `max_depth` header, optional opt-in read-only window-rooted ancestry evidence (`include_ancestry=true`, full snapshots only), or poll JSON delta via `since` | `interactive_only`, `max_nodes`, `breadth_first`, `skip_zero_rect`, `include_ancestry`, `ancestry_max_depth`, `ancestry_max_bytes`, `since` |
 | `app_events` | Subscribe to window-scoped UIA events (or opt-in `window_opened` for the attached PID), poll a cursor, inspect status, or unsubscribe (at most 4 active leases) | `action` (`subscribe\|poll\|status\|unsubscribe`), `window`, `kinds`, `subscription_id`, `since`, `limit`, `max_bytes` |
@@ -171,6 +171,8 @@ One trap in the setup: if the driven window happens to be in front when the sent
   - **UWP / Packaged Apps:** Launchers hand off to `ApplicationFrameHost.exe`; attaching by title lands on the frame window and can return an empty tree — attach by the owner `pid` instead. The pid changes on every launch.
   - **Password fields** are masked by UIA by design; the server reports `IsPassword` and never tries to read the value.
   - A blocking UIA call stalls the whole server until its timeout, because every call shares the one STA thread.
+  - **Window Enumeration vs. Attach Scope (`app_window` vs. `app_attach`):** `app_window` enumerates Win32 `EnumWindows` (including `visible: false` hidden windows, background/tool/IME/cloaked/zero-rect helpers, and UIPI-protected windows; capped at 20 items in `windows[]`, with `count`, `returned`, and `truncated`). `app_attach` only searches UIA3 desktop direct children (`Desktop.FindAllChildren()`) whose UIA `Name`, `ProcessId`, and `BoundingRectangle` are readable (preferring `>= 80x60` before smaller rects). A window listed by `app_window` is therefore **not guaranteed** to be attachable; if `visible: false`, call `app_window action="show"` before `app_attach`. For strict readers of `app_window list`, `count` and `windows[]` item fields are unchanged and `returned` / `truncated` are additive top-level fields starting in `0.7.1`.
+  - **0.7.1 Strict Parameter Validation:** All 10 registered tools reject empty `name_contains` / `title_contains` filters, mismatched parameter types, non-positive `timeout_ms` (`<= 0`), invalid `foreground_policy`, and unknown tool/nested keys with `BAD_ARGS` (see [docs/mcp-contract.md](docs/mcp-contract.md) for retained compatibility fields).
 
 ---
 

@@ -3,7 +3,8 @@
 ## 0.7.1 - 2026-12-02
 
 - **app_wait 的 state 不再静默降级**:state 只接受 appear / gone(区分大小写),其他任何值返回 BAD_ARGS。修前 state:"enabled" 会落进 (state == "appear") == present 的比较、被当成 gone 处理——对存在的元素永远超时,对不存在的元素反而立刻 ok,会让人写出反向断言。
-- **app_window 的 list 明确交代截断**:新增 returned(本次明细条数)与 truncated(count > returned)。count 仍是全部匹配数,明细仍封顶 WindowListLimit(20),但调用方不用再靠 count 和数组长度对不上来猜。
+- **app_window 的 list 明确交代截断（兼容说明）**:新增 returned(本次明细条数)与 truncated(count > returned)。count 仍是全部匹配数,明细仍封顶 WindowListLimit(20),windows[] 项结构 {hwnd,title,klass,pid,visible,rect} 保持不变。忽略未知顶层字段的读取端无需修改;采用严格顶层键白名单的读取端自 0.7.1 起需允许 returned 与 truncated。
+- **app_window 列举范围与 app_attach 可附着提示对齐（P3 ⑥）**：明确 `app_window`（Win32 `EnumWindows`，包含 `visible: false` 隐藏窗、工具/IME/后台/零矩形辅助窗与 UIPI 提权窗）比 `app_attach`（仅 UIA3 `Desktop.FindAllChildren()` 且可读 `Name`/`ProcessId`/`BoundingRectangle` 的窗口，优先 `>= 80x60`）范围更广。改进 `app_attach` `WINDOW_NOT_FOUND` 错误信息与 `hint`，显式告知被 `app_window` 列出不保证可附着及具体筛选/恢复步骤（如先 `app_window action="show"`）。评估后保持 `app_window` 纯 Win32 轻量枚举且不新增易误承诺的跨进程 UIA 元数据字段。
 - **未知工具参数拒绝与兼容迁移（可见行为变化）**:
   - **变化说明**:此前所有工具对拼写错误或未识别的顶层参数与嵌套对象字段会**静默忽略**（例如 `app_wait` 传 `statee="gone"` 静默退回 `appear`、`app_window` 传 `bogus_key=1` 仍返回 `ok`）。自本版本起，全部 10 个注册工具顶层参数及工具自有嵌套对象（`app_act.target`、`app_act.path`、`app_act.path.target`、`app_act.steps[i]`、`app_events.window`）在执行动作/启动进程前统一拒绝未知键并返回 `BAD_ARGS`，错误信息显式写出错误字段路径（如 `statee`、`bogus_key`、`target.nmae`、`window.bogus`、`steps[1].bogus_step_key`）及该位置的合法键清单。`app_act.steps[]` 到达未知字段坏步时遵循逐步回执契约（该步报 `BAD_ARGS`，外层 `isError=false`，保留前序步结果与 `stop_on_error` 语义）。
   - **确认保留的合法与兼容字段**:

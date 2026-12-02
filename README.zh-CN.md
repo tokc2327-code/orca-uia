@@ -2,7 +2,7 @@
 
 # orca-uia
 
-**0.7.0** · [更新要点](docs/whats-new-0.7.0.md)
+**0.7.1** · [变更日志](CHANGELOG.md) · [0.7.0 更新要点](docs/whats-new-0.7.0.md)
 
 **面向 AI agent 的 Windows UI Automation MCP 服务:优先用 Pattern,默认不碰鼠标键盘。**
 
@@ -90,9 +90,9 @@ dotnet publish src/OrcaUia.csproj -c Release -r win-x64
 | 工具 | 作用 | 关键参数 |
 | --- | --- | --- |
 | `app_launch` | 启动应用(只对已知的 Chromium/Electron 宿主自动加 `--force-renderer-accessibility`)并附加 | `path`、`args`、`title_contains`、`force_accessibility`、`preload_ms` |
-| `app_attach` | 按标题子串或 pid 附加到已在运行的顶层窗口(跳过托盘/输入法的碎窗口)并预加载控件树 | `title_contains`、`pid`、`preload`、`preload_ms` |
+| `app_attach` | 按 UIA 名称子串或 `pid` 附加到 UIA 可见的顶层窗口（仅搜 UIA 桌面直接子级，范围窄于 `app_window`）并预加载控件树 | `title_contains`、`pid`、`preload`、`preload_ms`、`foreground_policy` |
 | `app_warmup` | 轮询后代节点数直到稳定——Electron 树是懒构建的,这通常就是空树的解法 | `min_nodes`、`timeout_ms` |
-| `app_window` | 列出 / 显示 / 隐藏 / 聚焦顶层 `HWND`,包括 UIA 看不见的隐藏窗口和托盘窗口 | `action`(`list\|show\|hide\|focus`)、`pid`、`title_contains`、`class_contains` |
+| `app_window` | 列出（`{count, returned, truncated, windows}` 最多 20 条）/ 显示 / 隐藏 / 聚焦顶层 Win32 `HWND`，范围广于 `app_attach`（包含 UIA 看不见/不可附着的隐藏、托盘与辅助窗口） | `action`(`list\|show\|hide\|focus`)、`pid`、`title_contains`、`class_contains`、`foreground_policy` |
 | `app_cdp` | 用 DevTools 协议直接驱动 Chromium/Electron 的 `contenteditable` 与 DOM(零系统输入) | `action`(`targets\|eval\|focus\|insert_text\|clear\|click\|wait_for\|key`)、`port`、`selector`、`text` |
 | `app_snapshot` | 把可见控件树导成紧凑文本,带快照作用域 ID(`e1`、`e2`…)与 `max_depth` 表头,可选开启只读窗口根祖先链证据(`include_ancestry=true`,仅全量快照),或用 `since` 轮询增量 JSON | `interactive_only`、`max_nodes`、`breadth_first`、`skip_zero_rect`、`include_ancestry`、`ancestry_max_depth`、`ancestry_max_bytes`、`since` |
 | `app_events` | 订阅窗口作用域 UIA 事件(或显式启用 `window_opened` 监听当前 `app_attach` PID 的新窗口)、轮询游标、查状态或取消(最多 4 个活跃订阅) | `action`(`subscribe\|poll\|status\|unsubscribe`)、`window`、`kinds`、`subscription_id`、`since`、`limit`、`max_bytes` |
@@ -172,6 +172,8 @@ pwsh -File tests\foreground-sentinel.ps1 `
   - **UWP / 打包应用**:启动器会移交给 `ApplicationFrameHost.exe`;按标题附加会落在框架窗口上,可能拿到空树——改按所属 `pid` 附加。pid 每次启动都会变。
   - **密码框**按 UIA 的设计是被遮住的;服务只报 `IsPassword`,从不尝试读值。
   - 一次阻塞的 UIA 调用会卡住整个服务直到超时,因为所有调用共用那一条 STA 线程。
+  - **窗口列举与可附着范围差异（`app_window` vs. `app_attach`）**：`app_window` 基于 Win32 `EnumWindows`（包含 `visible: false` 隐藏窗、后台/工具/IME/DWM 遮蔽/零矩形辅助窗及 UIPI 提权窗；`windows[]` 最多返回 20 条，并附 `count`/`returned`/`truncated`）。`app_attach` 仅搜索可读 UIA `Name`/`ProcessId`/`BoundingRectangle` 的 UIA3 桌面直接子级（优先 `>= 80x60`）。因此被 `app_window` 列出不保证可被 `app_attach` 附着；若 `visible: false`，需先 `app_window action="show"` 再重试 `app_attach`。`0.7.1` 新增的 `returned` 与 `truncated` 为顶层增量字段，`count` 与 `windows[]` 项结构保持不变（仅严格禁止顶层未知字段的读取端需放行这两个新键）。
+  - **0.7.1 参数严格校验**：全部 10 个注册工具对空筛选串、错类型、`timeout_ms <= 0`、非法 `foreground_policy` 及未知顶层/嵌套参数统一返回 `BAD_ARGS`（兼容保留字段见 [docs/mcp-contract.md](docs/mcp-contract.md)）。
 
 ---
 
