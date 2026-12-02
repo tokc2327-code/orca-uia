@@ -186,6 +186,8 @@ public partial class Engine : IDisposable
     int idCounter;
     WatchedWindow? attachedIdentity;
     readonly string collectorInstanceId = Guid.NewGuid().ToString("N");
+    // app_window list detail is capped here; count always reports the full match total.
+    const int WindowListLimit = 20;
     long captureSeq;
     public string NegotiatedProtocolVersion { get; set; } = "2025-03-26";
 
@@ -708,7 +710,12 @@ public partial class Engine : IDisposable
             return Json(new
             {
                 count = hits.Count,
-                windows = hits.Take(20).Select(w => new
+                // The contract caps the detail list at 20 and keeps count as the full
+                // match total. Say so explicitly: a caller comparing count with
+                // windows.length would otherwise read the gap as "those windows vanished".
+                returned = Math.Min(hits.Count, WindowListLimit),
+                truncated = hits.Count > WindowListLimit,
+                windows = hits.Take(WindowListLimit).Select(w => new
                 {
                     hwnd = "0x" + w.H.ToString("X"),
                     title = Trunc(w.Title),
@@ -2778,6 +2785,13 @@ public partial class Engine : IDisposable
     {
         var name = a["name_contains"]?.GetValue<string>() ?? throw new ToolError("BAD_ARGS", "The required name_contains argument is missing.", "Pass the window-name substring to wait for in name_contains.");
         var state = a["state"]?.GetValue<string>() ?? "appear";
+        // The contract defines exactly two states. Anything else used to fall through to the
+        // `(state == "appear") == present` comparison and silently behave like "gone": a typo
+        // (state:"enabled") waited for a still-present element and timed out, and the same typo
+        // returned ok at once for an element that was never there.
+        if (state != "appear" && state != "gone")
+            throw new ToolError("BAD_ARGS", $"Unsupported app_wait state '{state}'.",
+                "Set state to appear or gone. Only those two are defined; to wait until an element becomes enabled, poll app_snapshot and read that node's enabled field.");
         int timeout = a["timeout_ms"]?.GetValue<int>() ?? 5000;
         var sw = Stopwatch.StartNew();
         while (sw.ElapsedMilliseconds < timeout)

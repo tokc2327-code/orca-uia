@@ -97,7 +97,7 @@ dotnet publish src/OrcaUia.csproj -c Release -r win-x64
 | `app_snapshot` | 把可见控件树导成紧凑文本,带快照作用域 ID(`e1`、`e2`…)与 `max_depth` 表头,可选开启只读窗口根祖先链证据(`include_ancestry=true`,仅全量快照),或用 `since` 轮询增量 JSON | `interactive_only`、`max_nodes`、`breadth_first`、`skip_zero_rect`、`include_ancestry`、`ancestry_max_depth`、`ancestry_max_bytes`、`since` |
 | `app_events` | 订阅窗口作用域 UIA 事件(或显式启用 `window_opened` 监听当前 `app_attach` PID 的新窗口)、轮询游标、查状态或取消(最多 4 个活跃订阅) | `action`(`subscribe\|poll\|status\|unsubscribe`)、`window`、`kinds`、`subscription_id`、`since`、`limit`、`max_bytes` |
 | `app_act` | 按带世代限定的快照 ID、限定于当前窗口的完整祖先 `path` 选择器（基于 `FindAllChildren` 逐层唯一匹配）或实时选择器执行单步动作或多步 `steps[]` 序列,返回动作前 `resolved` 身份、动作后状态与差异。`set_value` 可带 `unit`(`auto` / `native` / `percent`),TrackBar 写入会用控件自己的位置核对 | `id`、`path`（禁止与 `id`/普通选择器混用）或 `target`、`action`(`click\|set_value\|type\|press\|toggle`)、`input`(`pattern\|physical`)、`unit`、`steps[]`、`changes` |
-| `app_wait` | 等一个名字含某子串的元素出现或消失 | `name_contains`、`state`(`appear\|gone`)、`timeout_ms` |
+| `app_wait` | 等一个名字含某子串的元素出现或消失 | `name_contains`、`state`(`appear` / `gone`,其他值一律 `BAD_ARGS`)、`timeout_ms` |
 | `app_shot` | 用 `PrintWindow`(`PW_RENDERFULLCONTENT`)把单个窗口存成 PNG,给看得懂图的客户端兜底 | `path`、`title_contains`、`pid` |
 
 ---

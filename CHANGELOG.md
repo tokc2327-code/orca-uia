@@ -1,7 +1,12 @@
 # Changelog
 
-## 0.7.0 — 2026-12-01 (UIA-Refute-Runtime + UIA-Path-Selector + UIA-Ancestry + UIA-2026-11-30-01)
+## 0.7.1 - 2026-12-02
 
+- **app_wait 的 state 不再静默降级**:state 只接受 appear / gone(区分大小写),其他任何值返回 BAD_ARGS。修前 state:"enabled" 会落进 (state == "appear") == present 的比较、被当成 gone 处理——对存在的元素永远超时,对不存在的元素反而立刻 ok,会让人写出反向断言。
+- **app_window 的 list 明确交代截断**:新增 returned(本次明细条数)与 truncated(count > returned)。count 仍是全部匹配数,明细仍封顶 WindowListLimit(20),但调用方不用再靠 count 和数组长度对不上来猜。
+- 文档同步:docs/mcp-contract.md、README.md、README.zh-CN.md。
+
+## 0.7.0 — 2026-12-01 (UIA-Refute-Runtime + UIA-Path-Selector + UIA-Ancestry + UIA-2026-11-30-01)
 - **显式反驳 CLI 与运行时自动停用（`004_refutation_audit`，保持 `v1`–`v3` 兼容升级）**：
   - 新增增量 SQLite 迁移 `004_refutation_audit`（`skill_refutation_audit` 与 `skill_rederivation_link`，支持 `v3 -> v4` 无损升级与事务回滚），保留既有 `v1`–`v3` 库校验与既有验收命令兼容。
   - 新增共享证据校验引擎 `knowledge/refutation.mjs`、产品运行入口 `knowledge/skill-runner.mjs` 与 CLI 命令 `node knowledge/cli.mjs refute` / `node knowledge/cli.mjs run-skill`：严格以 SQLite 内权威记录（`skill_definition`、`skill_claim_ref`、`claim`、`skill_run`、`capture`、`observation`、`action_step`）与重算 SHA-256 交叉核验，不采信外部 JSON 自报状态；重复提交同一反驳证据严格幂等；明确拒绝跨版本反驳（`REFUTE_VERSION_SCOPE_MISMATCH`）、未绑定 claim（`REFUTE_CLAIM_NOT_BOUND_TO_SKILL_VERSION`）、缺记录（`REFUTE_MISSING_RUN_RECORD`）、合成/干跑（`REFUTE_SYNTHETIC_OR_DRY_RUN_REJECTED`）、重放（`REFUTE_REPLAY_REJECTED`）、篡改（`REFUTE_EVIDENCE_TAMPERED`）、非本地可信源（`REFUTE_UNTRUSTED_SOURCE`）、回读不可信（`REFUTE_UNTRUSTED_READBACK`）、动作未成功（`REFUTE_ACTION_NOT_EXECUTED`）与无语义矛盾（`REFUTE_NO_SEMANTIC_CONTRADICTION`）。
